@@ -1,6 +1,30 @@
-from fastapi import FastAPI
+import json
+import os
+import urllib.request
+
+from fastapi import FastAPI, Header, HTTPException, Request
 
 app = FastAPI(title="opencode")
+
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "rogermyr/opencode")
+
+
+def _post_json(url: str, payload: dict, headers: dict | None = None) -> dict:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", **(headers or {})},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.loads(response.read() or b"{}")
+
+
+def extract_task(update: dict) -> tuple[int | None, int | None, str]:
+    message = update.get("message") or {}
+    sender = message.get("from") or {}
+    chat = message.get("chat") or {}
+    return sender.get("id"), chat.get("id"), (message.get("text") or "").strip()
 
 
 @app.get("/")
@@ -11,3 +35,46 @@ def root():
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.post("/api/telegram")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: str | None = Header(default=None),
+):
+    webhook_secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
+    if webhook_secret and x_telegram_bot_api_secret_token != webhook_secret:
+        raise HTTPException(status_code=401, detail="invalid webhook secret")
+
+    update = await request.json()
+    user_id, chat_id, text = extract_task(update)
+
+    allowed = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "")
+    if not allowed or str(user_id) != allowed or not text:
+        # Ignora silenciosamente quem nao esta na allowlist.
+        return {"ok": True}
+
+    task = text.removeprefix("/opencode").strip() or text
+    github_token = os.environ["GITHUB_TOKEN"]
+    headers = {
+        "Authorization": f"Bearer {github_token}",
+        "Accept": "application/vnd.github+json",
+    }
+    issue = _post_json(
+        f"https://api.github.com/repos/{GITHUB_REPO}/issues",
+        {"title": task[:120], "body": f"Tarefa enviada pelo Telegram:\n\n{task}"},
+        headers,
+    )
+    _post_json(
+        f"https://api.github.com/repos/{GITHUB_REPO}/issues/{issue['number']}/comments",
+        {"body": f"/opencode {task}"},
+        headers,
+    )
+
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    if bot_token and chat_id:
+        _post_json(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            {"chat_id": chat_id, "text": f"Tarefa recebida. Issue: {issue['html_url']}"},
+        )
+    return {"ok": True, "issue": issue["html_url"]}
