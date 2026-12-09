@@ -1,0 +1,27 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "permission": {
+    "bash": {
+      "*": "ask",
+      "git status*": "allow",
+      "git diff*": "allow",
+      "git log*": "allow",
+      "ls*": "allow",
+      "python -m py_compile*": "allow",
+      "pytest*": "allow",
+      "rm *": "deny",
+      "rmdir *": "deny",
+      "git push*": "deny",
+      "git reset --hard*": "deny",
+      "git clean*": "deny",
+      "sudo *": "deny",
+      "chmod *": "deny",
+      "curl *": "ask",
+      "wget *": "ask"
+    },
+    "edit": "allow",
+    "webfetch": "ask",
+    "external_directory": "deny"
+  }
+}
