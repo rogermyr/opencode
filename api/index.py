@@ -577,6 +577,7 @@ def _github_error_message(exc: Exception) -> str:
 
 _MARKDOWN_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _WORKING_TEXT = {"working", "working on it", "processando", "em andamento"}
+FAILED_RUN_CONCLUSIONS = {"failure", "timed_out", "action_required"}
 
 
 def strip_markdown_links(text: str) -> str:
@@ -609,6 +610,25 @@ def is_question_issue(issue: dict) -> bool:
         return True
     title = str(issue.get("title", "")).strip().lower()
     return title.startswith("pergunta:")
+
+
+def is_opencode_workflow(run: dict) -> bool:
+    """Garante que so avisamos falhas do fluxo do opencode."""
+    name = str(run.get("name") or "").strip().lower()
+    return "opencode" in name
+
+
+def format_workflow_failure(run: dict) -> str:
+    """Monta o aviso enviado ao Telegram quando o fluxo do opencode falha."""
+    name = str(run.get("name") or "opencode").strip()
+    title = str(run.get("display_title") or "").strip()
+    url = str(run.get("html_url") or "").strip()
+    lines = [f'⚠️ O fluxo "{name}" falhou.']
+    if title:
+        lines.append(title)
+    if url:
+        lines.append(url)
+    return "\n".join(lines)
 
 
 def refresh_edited_comment(payload: dict) -> dict:
@@ -688,6 +708,18 @@ def github_event_message(event: str, payload: dict) -> str | None:
             return None
         title = issue.get("title", "")
         return f"Resposta do opencode para \"{title}\":\n\n{body}"
+
+    if event == "workflow_run":
+        # Avisa o usuario quando o fluxo do opencode falha, em vez de deixar
+        # a tarefa terminar em silencio sem PR nem resposta.
+        if payload.get("action") != "completed":
+            return None
+        run = payload.get("workflow_run") or {}
+        if not is_opencode_workflow(run):
+            return None
+        if str(run.get("conclusion") or "") not in FAILED_RUN_CONCLUSIONS:
+            return None
+        return format_workflow_failure(run)
 
     return None
 
