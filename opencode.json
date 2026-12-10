@@ -3,13 +3,20 @@
   "model": "opencode/deepseek-v4.1-flash-free",
   "permission": {
     "bash": {
-      "*": "ask",
+      "*": "deny",
+      "pwd*": "allow",
+      "cd *": "allow",
+      "ls*": "allow",
       "git status*": "allow",
       "git diff*": "allow",
       "git log*": "allow",
-      "ls*": "allow",
       "python -m py_compile*": "allow",
+      "python -m pytest*": "allow",
+      "python -m unittest*": "allow",
       "pytest*": "allow",
+      "npm test*": "allow",
+      "npm run test*": "allow",
+      "npm run build*": "allow",
       "rm *": "deny",
       "rmdir *": "deny",
       "git push*": "deny",
@@ -17,11 +24,15 @@
       "git clean*": "deny",
       "sudo *": "deny",
       "chmod *": "deny",
-      "curl *": "ask",
-      "wget *": "ask"
+      "curl *": "deny",
+      "wget *": "deny"
+    },
+    "read": {
+      "*": "allow",
+      "*.env*": "deny"
     },
     "edit": "allow",
-    "webfetch": "ask",
+    "webfetch": "deny",
     "external_directory": "deny"
   }
 }
