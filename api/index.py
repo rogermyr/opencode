@@ -1,5 +1,6 @@
 import json
 import os
+import urllib.error
 import urllib.request
 
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -62,21 +63,38 @@ async def telegram_webhook(
         "Authorization": f"Bearer {github_token}",
         "Accept": "application/vnd.github+json",
     }
-    issue = _post_json(
-        f"https://api.github.com/repos/{GITHUB_REPO}/issues",
-        {"title": task[:120], "body": f"Tarefa enviada pelo Telegram:\n\n{task}"},
-        headers,
-    )
-    _post_json(
-        f"https://api.github.com/repos/{GITHUB_REPO}/issues/{issue['number']}/comments",
-        {"body": f"/opencode {task}"},
-        headers,
-    )
-
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    if bot_token and chat_id:
-        _post_json(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            {"chat_id": chat_id, "text": f"Tarefa recebida. Issue: {issue['html_url']}"},
+
+    def notify(text: str) -> None:
+        if bot_token and chat_id:
+            try:
+                _post_json(
+                    f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                    {"chat_id": chat_id, "text": text},
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"telegram: falha ao responder: {exc}", flush=True)
+
+    try:
+        issue = _post_json(
+            f"https://api.github.com/repos/{GITHUB_REPO}/issues",
+            {"title": task[:120], "body": f"Tarefa enviada pelo Telegram:\n\n{task}"},
+            headers,
         )
+        _post_json(
+            f"https://api.github.com/repos/{GITHUB_REPO}/issues/{issue['number']}/comments",
+            {"body": f"/opencode {task}"},
+            headers,
+        )
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:300]
+        print(f"github: HTTP {exc.code} {detail}", flush=True)
+        notify(f"Erro ao criar a issue no GitHub: HTTP {exc.code}. Verifique o GITHUB_TOKEN.")
+        return {"ok": False, "stage": "github", "status": exc.code}
+    except Exception as exc:  # noqa: BLE001
+        print(f"github: falha {exc}", flush=True)
+        notify("Erro inesperado ao falar com o GitHub.")
+        return {"ok": False, "stage": "github"}
+
+    notify(f"Tarefa recebida. Issue: {issue['html_url']}")
     return {"ok": True, "issue": issue["html_url"]}
