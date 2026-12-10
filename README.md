@@ -26,6 +26,7 @@ Telegram -> rota de API na Vercel (`/api/telegram`) -> comentário `/opencode <t
 - Mensagem livre: cria uma issue no repositório padrão (primeira linha vira título, o resto vira corpo).
 - `/opencode <tarefa>` e `/licitaradar-* <tarefa>`: escolhem o repositório pelo alias.
 - `/issue [repo] <tarefa>`: cria a issue escolhendo o repositório por alias ou `owner/repo`.
+- `/fechar [repo] <numero> [comentario]`: encerra uma issue, com comentário opcional.
 - `/status [repo]`: resume issues e PRs abertos.
 - `/issues [repo]` e `/prs [repo]`: listam issues e PRs abertos.
 - `/repos`: lista os repositórios disponíveis.

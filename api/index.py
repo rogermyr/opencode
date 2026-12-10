@@ -25,8 +25,10 @@ REPOS = {
 
 HELP_COMMANDS = {"ajuda", "help", "start", "comandos"}
 CREATE_COMMANDS = {"issue", "nova", "new", "criar", "task", "tarefa"}
+CLOSE_COMMANDS = {"fechar", "encerrar", "close", "fecha"}
 REPO_PATTERN = re.compile(r"^[\w.-]+/[\w.-]+$")
 COMMAND_PATTERN = re.compile(r"^[a-z0-9_-]+$")
+ISSUE_REF_PATTERN = re.compile(r"^#?(\d+)$")
 
 READ_COMMANDS = {
     "status": "issues",
@@ -46,6 +48,7 @@ HELP_TEXT = (
     "- Use /licitaradar-frontend <tarefa>, /licitaradar-backend <tarefa> "
     "ou /licitaradar-worker <tarefa> para os outros repositorios.\n"
     "- /issue [repo] <tarefa> cria uma issue escolhendo o repositorio.\n"
+    "- /fechar [repo] <numero> [comentario] encerra uma issue.\n"
     "- /status [repo] mostra issues e PRs abertos.\n"
     "- /issues [repo] lista as issues abertas.\n"
     "- /prs [repo] lista os PRs abertos.\n"
@@ -104,6 +107,19 @@ def resolve_repo(args: str, default: str | None = None) -> tuple[str, str]:
     return default, text
 
 
+def parse_issue_ref(args: str, default: str | None = None) -> tuple[str, int | None, str]:
+    """Resolve repo, numero da issue e comentario opcional.
+
+    Aceita "123", "#123", "repo 123" e "repo #123 comentario".
+    """
+    repo, rest = resolve_repo(args, default)
+    first, _, remainder = rest.partition(" ")
+    match = ISSUE_REF_PATTERN.match(first)
+    if not match:
+        return repo, None, rest
+    return repo, int(match.group(1)), remainder.strip()
+
+
 def format_repo_list() -> str:
     lines = ["Repositorios disponiveis:"]
     for alias, repo in REPOS.items():
@@ -113,15 +129,25 @@ def format_repo_list() -> str:
     return "\n".join(lines)
 
 
-def _post_json(url: str, payload: dict, headers: dict | None = None) -> dict:
+def _json_request(
+    method: str, url: str, payload: dict | None = None, headers: dict | None = None
+) -> dict:
     request = urllib.request.Request(
         url,
-        data=json.dumps(payload).encode(),
+        data=None if payload is None else json.dumps(payload).encode(),
         headers={"Content-Type": "application/json", **(headers or {})},
-        method="POST",
+        method=method,
     )
     with urllib.request.urlopen(request, timeout=10) as response:
         return json.loads(response.read() or b"{}")
+
+
+def _post_json(url: str, payload: dict, headers: dict | None = None) -> dict:
+    return _json_request("POST", url, payload, headers)
+
+
+def _patch_json(url: str, payload: dict, headers: dict | None = None) -> dict:
+    return _json_request("PATCH", url, payload, headers)
 
 
 def _get_json(url: str, headers: dict | None = None) -> dict | list:
@@ -219,6 +245,22 @@ def create_issue(repo: str, task: str, headers: dict) -> dict:
         headers,
     )
     return issue
+
+
+def close_issue(repo: str, number: int, headers: dict, comment: str = "") -> dict:
+    """Comenta (opcionalmente) e encerra a issue informada."""
+    comment = (comment or "").strip()
+    if comment:
+        _post_json(
+            f"{GITHUB_API}/repos/{repo}/issues/{number}/comments",
+            {"body": comment},
+            headers,
+        )
+    return _patch_json(
+        f"{GITHUB_API}/repos/{repo}/issues/{number}",
+        {"state": "closed"},
+        headers,
+    )
 
 
 def split_message(text: str, limit: int = MAX_MESSAGE_LENGTH) -> list[str]:
@@ -393,6 +435,40 @@ async def telegram_webhook(
             return {"ok": False, "stage": "github"}
         notify(FORMATTERS[command](repo, items), ctx["message_id"])
         return {"ok": True, "command": command, "repo": repo}
+
+    if command in CLOSE_COMMANDS:
+        headers = github_headers()
+        if not headers:
+            notify("GITHUB_TOKEN nao configurado.")
+            return {"ok": False, "stage": "config"}
+        repo, number, comment = parse_issue_ref(args)
+        if number is None:
+            notify(
+                "Informe o numero da issue, por exemplo: "
+                "/fechar 123 ou /fechar licitaradar-frontend 123."
+            )
+            return {"ok": False, "stage": "empty"}
+        try:
+            issue = close_issue(repo, number, headers, comment)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:300]
+            print(f"github: HTTP {exc.code} {detail}", flush=True)
+            notify(f"Erro ao encerrar a issue no GitHub: HTTP {exc.code}. Verifique o GITHUB_TOKEN.")
+            return {"ok": False, "stage": "github", "status": exc.code}
+        except Exception as exc:  # noqa: BLE001
+            print(f"github: falha {exc}", flush=True)
+            notify("Erro inesperado ao falar com o GitHub.")
+            return {"ok": False, "stage": "github"}
+        notify(
+            f"Issue #{number} encerrada em {repo}.\n{issue.get('html_url', '')}",
+            ctx["message_id"],
+        )
+        return {
+            "ok": True,
+            "command": command,
+            "repo": repo,
+            "issue": issue.get("html_url"),
+        }
 
     if command in REPOS:
         repo, task = REPOS[command], args
