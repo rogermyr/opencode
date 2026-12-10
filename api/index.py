@@ -22,6 +22,7 @@ REPOS = {
     "licitaradar-backend": "rogermyr/licita_backend_vercel",
     "licitaradar-worker": "rogermyr/vercel_saas",
 }
+ALIAS_BY_REPO = {repo: alias for alias, repo in REPOS.items()}
 
 HELP_COMMANDS = {"ajuda", "help", "start", "comandos"}
 CREATE_COMMANDS = {"issue", "nova", "new", "criar", "task", "tarefa"}
@@ -35,6 +36,7 @@ QUESTION_INSTRUCTION = (
 REPO_PATTERN = re.compile(r"^[\w.-]+/[\w.-]+$")
 COMMAND_PATTERN = re.compile(r"^[a-z0-9_-]+$")
 ISSUE_REF_PATTERN = re.compile(r"^#?(\d+)$")
+SELECTION_PATTERN = re.compile(r"^\s*(\d{1,3})\s*$")
 
 READ_COMMANDS = {
     "status": "issues",
@@ -55,7 +57,7 @@ HELP_TEXT = (
     "━━━━━━━━━━━━━━━━━━━━\n"
     "🚀 COMEÇO RÁPIDO\n"
     "━━━━━━━━━━━━━━━━━━━━\n"
-    "• Envie uma mensagem para criar uma issue no repositório padrão.\n"
+    "• Envie uma mensagem para criar uma issue; o bot pergunta o repositório.\n"
     "• Responda a uma mensagem para anexar o contexto à tarefa.\n"
     "• Exemplo: /opencode corrigir o botão de login\n"
     "\n"
@@ -66,7 +68,7 @@ HELP_TEXT = (
     "• /licitaradar-frontend <tarefa>\n"
     "• /licitaradar-backend <tarefa>\n"
     "• /licitaradar-worker <tarefa>\n"
-    "• /repos — lista os repositórios disponíveis\n"
+    "• /repos — lista os repositórios disponíveis (numerados)\n"
     "\n"
     "━━━━━━━━━━━━━━━━━━━━\n"
     "📌 TAREFAS E ISSUES\n"
@@ -88,7 +90,8 @@ HELP_TEXT = (
     "💡 DICAS\n"
     "━━━━━━━━━━━━━━━━━━━━\n"
     "• A primeira linha vira o título da issue; o restante vira o corpo.\n"
-    "• O [repo] é opcional: sem ele, vale o repositório padrão.\n"
+    "• O [repo] é opcional: sem ele, o bot pergunta qual usar.\n"
+    "• Sem repositório, responda só com o número da lista (ex.: 1).\n"
     "• Comandos desconhecidos não criam issues por engano.\n"
     "\n"
     "É só mandar sua tarefa. ✨"
@@ -100,9 +103,56 @@ SEEN_UPDATES_TTL = 24 * 60 * 60
 RATE_LIMIT = 20
 RATE_WINDOW = 60
 
+PENDING_REPO_TTL = 10 * 60
+
 _seen_updates: dict[int, float] = {}
 _rate_events: dict[int, list[float]] = {}
+_pending_repos: dict[int, dict] = {}
 _state_lock = threading.Lock()
+
+
+def remember_pending(
+    user_id: int | None,
+    text: str,
+    reply_text: str,
+    message_id: int | None,
+    now: float | None = None,
+) -> list[str]:
+    """Guarda a tarefa original aguardando a escolha numerica do repositorio."""
+    choices = list(REPOS.values())
+    if user_id is None:
+        return choices
+    now = now or time.time()
+    with _state_lock:
+        _pending_repos[user_id] = {
+            "text": text,
+            "reply_text": reply_text or "",
+            "message_id": message_id,
+            "choices": choices,
+            "ts": now,
+        }
+    return choices
+
+
+def get_pending(user_id: int | None, now: float | None = None) -> dict | None:
+    if user_id is None:
+        return None
+    now = now or time.time()
+    with _state_lock:
+        pending = _pending_repos.get(user_id)
+        if not pending:
+            return None
+        if now - pending["ts"] > PENDING_REPO_TTL:
+            _pending_repos.pop(user_id, None)
+            return None
+        return pending
+
+
+def clear_pending(user_id: int | None) -> None:
+    if user_id is None:
+        return
+    with _state_lock:
+        _pending_repos.pop(user_id, None)
 
 
 def split_command(text: str) -> tuple[str, str]:
@@ -128,19 +178,30 @@ def parse_command(text: str) -> tuple[str, str]:
     return GITHUB_REPO, (text or "").strip()
 
 
-def resolve_repo(args: str, default: str | None = None) -> tuple[str, str]:
-    """Resolve o repo a partir de um alias ou de owner/repo no inicio dos args."""
-    default = default or GITHUB_REPO
+def parse_repo_prefix(args: str) -> tuple[str | None, str]:
+    """Retorna (repo, resto) quando os args comecam com alias ou owner/repo.
+
+    Quando nao ha repositorio explicito, retorna (None, args_original).
+    """
     text = (args or "").strip()
     if not text:
-        return default, ""
+        return None, ""
     first, _, rest = text.partition(" ")
     key = first.lower()
     if key in REPOS:
         return REPOS[key], rest.strip()
     if REPO_PATTERN.match(first):
         return first, rest.strip()
-    return default, text
+    return None, text
+
+
+def resolve_repo(args: str, default: str | None = None) -> tuple[str, str]:
+    """Resolve o repo a partir de um alias ou de owner/repo no inicio dos args."""
+    default = default or GITHUB_REPO
+    repo, rest = parse_repo_prefix(args)
+    if repo is None:
+        return default, (args or "").strip()
+    return repo, rest
 
 
 def parse_issue_ref(args: str, default: str | None = None) -> tuple[str, int | None, str]:
@@ -157,12 +218,38 @@ def parse_issue_ref(args: str, default: str | None = None) -> tuple[str, int | N
 
 
 def format_repo_list() -> str:
-    lines = ["Repositorios disponiveis:"]
-    for alias, repo in REPOS.items():
-        marker = " (padrao)" if repo == GITHUB_REPO else ""
-        lines.append(f"- /{alias}{marker} -> {repo}")
-    lines.append("Sem prefixo, a tarefa vai para o repositorio padrao.")
+    lines = ["Repositorios disponiveis:", ""]
+    for index, (alias, repo) in enumerate(REPOS.items(), 1):
+        lines.append(f"{index}) {alias} -> {repo}")
+    lines.append("")
+    lines.append("Quando o repositorio nao for informado, escolha pelo numero.")
     return "\n".join(lines)
+
+
+def format_repo_menu(choices: list[str] | None = None) -> str:
+    """Monta a lista numerada usada na selecao do repositorio."""
+    choices = list(choices or REPOS.values())
+    lines = ["Escolha o repositorio respondendo com o numero:", ""]
+    for index, repo in enumerate(choices, 1):
+        alias = ALIAS_BY_REPO.get(repo)
+        label = f"{alias} ({repo})" if alias else repo
+        lines.append(f"{index}) {label}")
+    return "\n".join(lines)
+
+
+def is_repo_selection(text: str) -> bool:
+    return bool(SELECTION_PATTERN.match(text or ""))
+
+
+def parse_repo_selection(text: str, choices: list[str]) -> str | None:
+    """Converte a resposta numerica no repositorio correspondente."""
+    match = SELECTION_PATTERN.match(text or "")
+    if not match:
+        return None
+    index = int(match.group(1))
+    if 1 <= index <= len(choices):
+        return choices[index - 1]
+    return None
 
 
 def _json_request(
@@ -580,6 +667,11 @@ async def telegram_webhook(
             except Exception as exc:  # noqa: BLE001
                 print(f"telegram: falha ao responder: {exc}", flush=True)
 
+    def request_repo_selection() -> dict:
+        choices = remember_pending(user_id, text, ctx["reply_text"], ctx["message_id"])
+        notify(format_repo_menu(choices), ctx["message_id"])
+        return {"ok": True, "stage": "choose_repo"}
+
     if not claim_update(ctx["update_id"]):
         print(f"telegram: update duplicado update_id={ctx['update_id']}", flush=True)
         return {"ok": True, "duplicate": True}
@@ -590,6 +682,27 @@ async def telegram_webhook(
         return {"ok": False, "stage": "rate_limit"}
 
     command, args = split_command(text)
+
+    forced_repo = None
+    pending = get_pending(user_id)
+    if pending:
+        if is_repo_selection(text):
+            chosen = parse_repo_selection(text, pending["choices"])
+            if chosen is None:
+                notify(
+                    "Numero invalido.\n\n" + format_repo_menu(pending["choices"]),
+                    ctx["message_id"],
+                )
+                return {"ok": True, "stage": "choose_repo"}
+            clear_pending(user_id)
+            forced_repo = chosen
+            text = pending["text"]
+            ctx["text"] = text
+            ctx["reply_text"] = pending.get("reply_text", "")
+            ctx["message_id"] = pending.get("message_id")
+            command, args = split_command(text)
+        else:
+            clear_pending(user_id)
 
     if command in HELP_COMMANDS or is_help_command(text):
         print(f"telegram: ajuda solicitada user_id={user_id}", flush=True)
@@ -609,7 +722,13 @@ async def telegram_webhook(
         if not headers:
             notify("GITHUB_TOKEN nao configurado.")
             return {"ok": False, "stage": "config"}
-        repo, _ = resolve_repo(args)
+        prefix_repo, _ = parse_repo_prefix(args)
+        if forced_repo is not None:
+            repo = forced_repo
+        elif prefix_repo is not None:
+            repo = prefix_repo
+        else:
+            return request_repo_selection()
         kind = READ_COMMANDS[command]
         try:
             items = fetch_repo_items(repo, kind, headers)
@@ -625,13 +744,20 @@ async def telegram_webhook(
         if not headers:
             notify("GITHUB_TOKEN nao configurado.")
             return {"ok": False, "stage": "config"}
-        repo, number, comment = parse_issue_ref(args)
+        repo, number, comment = parse_issue_ref(args, default=forced_repo or GITHUB_REPO)
         if number is None:
             notify(
                 "Informe o numero da issue, por exemplo: "
                 "/fechar 123 ou /fechar licitaradar-frontend 123."
             )
             return {"ok": False, "stage": "empty"}
+        if forced_repo is not None:
+            repo = forced_repo
+        else:
+            prefix_repo, _ = parse_repo_prefix(args)
+            if prefix_repo is None:
+                return request_repo_selection()
+            repo = prefix_repo
         try:
             issue = close_issue(repo, number, headers, comment)
         except urllib.error.HTTPError as exc:
@@ -655,15 +781,27 @@ async def telegram_webhook(
         }
 
     if command in QUESTION_COMMANDS:
-        repo, question = resolve_repo(args)
-        if ctx["reply_text"]:
-            question = f"{question}\n\nContexto (mensagem respondida):\n{ctx['reply_text']}"
+        prefix_repo, prefix_rest = parse_repo_prefix(args)
+        if forced_repo is not None:
+            repo, question = forced_repo, args
+        elif prefix_repo is not None:
+            repo, question = prefix_repo, prefix_rest
+        else:
+            repo, question = None, args
         if not question.strip():
             notify(
                 "Envie a pergunta junto com o comando, por exemplo: "
                 "/pergunta como funciona o webhook?"
             )
             return {"ok": False, "stage": "empty"}
+        if repo is None:
+            headers = github_headers()
+            if not headers:
+                notify("GITHUB_TOKEN nao configurado.")
+                return {"ok": False, "stage": "config"}
+            return request_repo_selection()
+        if ctx["reply_text"]:
+            question = f"{question}\n\nContexto (mensagem respondida):\n{ctx['reply_text']}"
         headers = github_headers()
         if not headers:
             notify("GITHUB_TOKEN nao configurado.")
@@ -695,21 +833,34 @@ async def telegram_webhook(
     if command in REPOS:
         repo, task = REPOS[command], args
     elif command in CREATE_COMMANDS:
-        repo, task = resolve_repo(args)
+        prefix_repo, prefix_rest = parse_repo_prefix(args)
+        if prefix_repo is not None:
+            repo, task = prefix_repo, prefix_rest
+        elif forced_repo is not None:
+            repo, task = forced_repo, args
+        else:
+            repo, task = None, args
     elif not command:
-        repo, task = GITHUB_REPO, text
+        repo, task = forced_repo, args
     elif COMMAND_PATTERN.match(command):
         notify(f"Comando desconhecido: /{command}\n\n{HELP_TEXT}")
         return {"ok": True, "unknown": command}
     else:
-        repo, task = GITHUB_REPO, text
-
-    if ctx["reply_text"]:
-        task = f"{task}\n\nContexto (mensagem respondida):\n{ctx['reply_text']}"
+        repo, task = forced_repo, args
 
     if not task.strip():
         notify("Envie uma tarefa junto com o comando, por exemplo: /opencode corrigir o README.")
         return {"ok": False, "stage": "empty"}
+
+    if repo is None:
+        headers = github_headers()
+        if not headers:
+            notify("GITHUB_TOKEN nao configurado.")
+            return {"ok": False, "stage": "config"}
+        return request_repo_selection()
+
+    if ctx["reply_text"]:
+        task = f"{task}\n\nContexto (mensagem respondida):\n{ctx['reply_text']}"
 
     headers = github_headers()
     if not headers:

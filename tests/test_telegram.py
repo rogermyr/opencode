@@ -56,13 +56,16 @@ from api.index import (
     format_issues,
     format_pulls,
     format_repo_list,
+    format_repo_menu,
     format_status,
     github_event_message,
     is_help_command,
     is_question_issue,
+    is_repo_selection,
     is_working_placeholder,
     parse_command,
     parse_issue_ref,
+    parse_repo_selection,
     rate_limited,
     refresh_edited_comment,
     resolve_repo,
@@ -326,8 +329,27 @@ class PureFunctionTests(unittest.TestCase):
 
     def test_format_repo_list(self):
         text = format_repo_list()
-        self.assertIn("/opencode", text)
-        self.assertIn("padrao", text)
+        self.assertIn("opencode", text)
+        self.assertIn("1)", text)
+        self.assertIn("escolha pelo numero", text)
+
+    def test_format_repo_menu_is_numbered(self):
+        text = format_repo_menu()
+        choices = list(index.REPOS.values())
+        for position, repo in enumerate(choices, 1):
+            self.assertIn(f"{position})", text)
+            self.assertIn(repo, text)
+        self.assertIn("respondendo com o numero", text)
+
+    def test_parse_repo_selection(self):
+        choices = list(index.REPOS.values())
+        self.assertEqual(parse_repo_selection(" 1 ", choices), choices[0])
+        self.assertEqual(parse_repo_selection(str(len(choices)), choices), choices[-1])
+        self.assertIsNone(parse_repo_selection("0", choices))
+        self.assertIsNone(parse_repo_selection(str(len(choices) + 1), choices))
+        self.assertIsNone(parse_repo_selection("abc", choices))
+        self.assertTrue(is_repo_selection("2"))
+        self.assertFalse(is_repo_selection("duas"))
 
     def test_format_status_and_lists(self):
         items = [
@@ -361,6 +383,7 @@ class WebhookTests(unittest.TestCase):
     def setUp(self):
         index._seen_updates.clear()
         index._rate_events.clear()
+        index._pending_repos.clear()
 
     def test_help_command_replies_without_creating_issue(self):
         calls = []
@@ -397,7 +420,7 @@ class WebhookTests(unittest.TestCase):
                 run_webhook(build_update("/ajuda"), headers="errado")
         self.assertEqual(ctx.exception.status_code, 401)
 
-    def test_plain_task_creates_issue_and_comment(self):
+    def test_plain_task_asks_for_repo_then_creates_issue(self):
         calls = []
 
         def fake_post_json(url, payload, headers=None):
@@ -412,21 +435,32 @@ class WebhookTests(unittest.TestCase):
             "GITHUB_TOKEN": "gh",
         }
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
-            result = run_webhook(build_update("Corrigir login\nDetalhes do bug", message_id=10))
+            first = run_webhook(
+                build_update("Corrigir login\nDetalhes do bug", update_id=1, message_id=10)
+            )
+            menu_calls = [c for c in calls if "sendMessage" in c[0]]
+            self.assertEqual(first, {"ok": True, "stage": "choose_repo"})
+            self.assertEqual(len(menu_calls), 1)
+            self.assertIn("1)", menu_calls[0][1]["text"])
+            self.assertIn("2)", menu_calls[0][1]["text"])
+            self.assertFalse(any(c[0].endswith("/issues") for c in calls))
 
-        self.assertEqual(result, {"ok": True, "issue": "https://github.com/r/r/issues/5"})
+            second = run_webhook(build_update("2", update_id=2, message_id=11))
+
+        chosen = list(index.REPOS.values())[1]
+        self.assertEqual(second, {"ok": True, "issue": "https://github.com/r/r/issues/5"})
         issue_calls = [c for c in calls if c[0].endswith("/issues")]
         comment_calls = [c for c in calls if c[0].endswith("/comments")]
-        send_calls = [c for c in calls if "sendMessage" in c[0]]
         self.assertEqual(len(issue_calls), 1)
+        self.assertIn(chosen, issue_calls[0][0])
         self.assertEqual(issue_calls[0][1]["title"], "Corrigir login")
         self.assertIn("Detalhes do bug", issue_calls[0][1]["body"])
         self.assertEqual(len(comment_calls), 1)
         self.assertTrue(comment_calls[0][1]["body"].startswith("/opencode "))
-        self.assertEqual(len(send_calls), 1)
-        self.assertEqual(send_calls[0][1]["reply_to_message_id"], 10)
+        send_calls = [c for c in calls if "sendMessage" in c[0]]
+        self.assertEqual(send_calls[-1][1]["reply_to_message_id"], 10)
 
-    def test_reply_context_is_added_to_task(self):
+    def test_reply_context_is_added_to_task_after_repo_choice(self):
         calls = []
 
         def fake_post_json(url, payload, headers=None):
@@ -441,10 +475,123 @@ class WebhookTests(unittest.TestCase):
             "GITHUB_TOKEN": "gh",
         }
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
-            run_webhook(build_update("investigar", reply_text="erro no login"))
+            run_webhook(build_update("investigar", update_id=1, reply_text="erro no login"))
+            run_webhook(build_update("1", update_id=2))
 
         issue_call = [c for c in calls if c[0].endswith("/issues")][0]
         self.assertIn("erro no login", issue_call[1]["body"])
+
+    def test_question_without_repo_asks_then_uses_choice(self):
+        calls = []
+
+        def fake_post_json(url, payload, headers=None):
+            calls.append((url, payload, headers))
+            if url.endswith("/issues"):
+                return {"number": 9, "html_url": "https://github.com/r/r/issues/9"}
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
+            first = run_webhook(build_update("/pergunta como funciona?", update_id=1))
+            self.assertEqual(first, {"ok": True, "stage": "choose_repo"})
+            self.assertFalse(any(c[0].endswith("/issues") for c in calls))
+
+            second = run_webhook(build_update("3", update_id=2))
+
+        chosen = list(index.REPOS.values())[2]
+        self.assertEqual(
+            second,
+            {"ok": True, "command": "pergunta", "repo": chosen, "issue": "https://github.com/r/r/issues/9"},
+        )
+        issue_calls = [c for c in calls if c[0].endswith("/issues")]
+        self.assertEqual(len(issue_calls), 1)
+        self.assertIn(chosen, issue_calls[0][0])
+        self.assertIn("como funciona?", issue_calls[0][1]["body"])
+
+    def test_invalid_repo_selection_reshows_menu_and_keeps_pending(self):
+        calls = []
+
+        def fake_post_json(url, payload, headers=None):
+            calls.append((url, payload, headers))
+            if url.endswith("/issues"):
+                return {"number": 5, "html_url": "https://github.com/r/r/issues/5"}
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
+            run_webhook(build_update("Corrigir login", update_id=1))
+            invalid = run_webhook(build_update("99", update_id=2))
+            self.assertEqual(invalid, {"ok": True, "stage": "choose_repo"})
+            self.assertFalse(any(c[0].endswith("/issues") for c in calls))
+
+            result = run_webhook(build_update("1", update_id=3))
+
+        self.assertEqual(result, {"ok": True, "issue": "https://github.com/r/r/issues/5"})
+        issue_calls = [c for c in calls if c[0].endswith("/issues")]
+        self.assertEqual(len(issue_calls), 1)
+        self.assertIn(list(index.REPOS.values())[0], issue_calls[0][0])
+        menus = [c for c in calls if "sendMessage" in c[0] and "respondendo com o numero" in c[1]["text"]]
+        self.assertEqual(len(menus), 2)
+
+    def test_new_message_discards_pending_selection(self):
+        calls = []
+
+        def fake_post_json(url, payload, headers=None):
+            calls.append((url, payload, headers))
+            if url.endswith("/issues"):
+                return {"number": 5, "html_url": "https://github.com/r/r/issues/5"}
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
+            run_webhook(build_update("Corrigir login", update_id=1))
+            result = run_webhook(build_update("/opencode outra tarefa", update_id=2))
+
+        self.assertEqual(result, {"ok": True, "issue": "https://github.com/r/r/issues/5"})
+        issue_calls = [c for c in calls if c[0].endswith("/issues")]
+        self.assertEqual(len(issue_calls), 1)
+        self.assertIn(index.REPOS["opencode"], issue_calls[0][0])
+        self.assertEqual(index.get_pending(42), None)
+
+    def test_status_without_repo_asks_for_selection(self):
+        posted = []
+        items = [{"number": 1, "title": "Issue", "html_url": "https://x/1"}]
+
+        def fake_post_json(url, payload, headers=None):
+            posted.append((url, payload))
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: items
+        ), mock.patch.object(index, "_post_json", fake_post_json):
+            first = run_webhook(build_update("/status", update_id=1))
+            self.assertEqual(first, {"ok": True, "stage": "choose_repo"})
+            self.assertFalse(any("github.com" in url for url, _ in posted))
+
+            second = run_webhook(build_update("1", update_id=2))
+
+        self.assertEqual(
+            second,
+            {"ok": True, "command": "status", "repo": list(index.REPOS.values())[0]},
+        )
+        self.assertIn("Status de", posted[-1][1]["text"])
 
     def test_question_command_creates_labeled_issue_without_pr(self):
         calls = []
@@ -577,7 +724,7 @@ class WebhookTests(unittest.TestCase):
             return {}
 
         env = {"TELEGRAM_ALLOWED_USER_ID": "42", "TELEGRAM_BOT_TOKEN": "token", "GITHUB_TOKEN": "gh"}
-        update = build_update("Corrigir algo", update_id=555)
+        update = build_update("/opencode Corrigir algo", update_id=555)
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
             first = run_webhook(update)
             second = run_webhook(update)
