@@ -21,7 +21,27 @@ Telegram -> rota de API na Vercel (`/api/telegram`) -> comentário `/opencode <t
 - Comandos destrutivos bloqueados ou em "ask" na configuração do opencode.
 - Nada de merge automático; todo merge é manual.
 
+## Funções do bot
+
+- Mensagem livre: cria uma issue no repositório padrão (primeira linha vira título, o resto vira corpo).
+- `/opencode <tarefa>` e `/licitaradar-* <tarefa>`: escolhem o repositório pelo alias.
+- `/issue [repo] <tarefa>`: cria a issue escolhendo o repositório por alias ou `owner/repo`.
+- `/status [repo]`: resume issues e PRs abertos.
+- `/issues [repo]` e `/prs [repo]`: listam issues e PRs abertos.
+- `/repos`: lista os repositórios disponíveis.
+- `/ping`: verifica se o bot está no ar.
+- `/ajuda`, `/help` e `/start`: mostram a ajuda.
+- Responder uma mensagem anexa o texto respondido como contexto da tarefa.
+
+Confiabilidade e segurança:
+
+- `update_id` é usado como chave de idempotência para ignorar reentregas do Telegram.
+- Há um limite simples de mensagens por usuário para evitar abuso/flood.
+- O segredo do webhook é comparado em tempo constante.
+- Mensagens longas são divididas antes de enviar ao Telegram.
+- Comandos desconhecidos não criam issues por engano.
+
 ## App base
 
-- `api/index.py`: app FastAPI mínimo (rota `/` e `/health`).
-- A rota `/api/telegram` será adicionada em etapa posterior.
+- `api/index.py`: app FastAPI com `/`, `/health`, `/api/telegram` e `/api/github`.
+- `tests/test_telegram.py`: testes de parsing, comandos, idempotência, limite e webhooks.
