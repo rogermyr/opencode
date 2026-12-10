@@ -111,6 +111,13 @@ class PureFunctionTests(unittest.TestCase):
         self.assertEqual(split_command("/Opencode@MeuBot corrigir"), ("opencode", "corrigir"))
         self.assertEqual(split_command("corrigir"), ("", "corrigir"))
 
+    def test_help_text_has_friendly_layout(self):
+        self.assertIn("Central de Ajuda", HELP_TEXT)
+        self.assertIn("🚀", HELP_TEXT)
+        self.assertIn("📁", HELP_TEXT)
+        self.assertIn("/status", HELP_TEXT)
+        self.assertLessEqual(len(HELP_TEXT), index.MAX_MESSAGE_LENGTH)
+
     def test_is_help_command(self):
         self.assertTrue(is_help_command("/ajuda"))
         self.assertTrue(is_help_command("  /ajuda  "))
