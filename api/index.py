@@ -98,3 +98,32 @@ async def telegram_webhook(
 
     notify(f"Tarefa recebida. Issue: {issue['html_url']}")
     return {"ok": True, "issue": issue["html_url"]}
+
+
+@app.post("/api/github")
+async def github_webhook(request: Request):
+    import hashlib
+    import hmac
+
+    body = await request.body()
+    secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
+    signature = request.headers.get("x-hub-signature-256", "")
+    expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    if not secret or not hmac.compare_digest(signature, expected):
+        raise HTTPException(status_code=401, detail="invalid webhook signature")
+
+    event = request.headers.get("x-github-event", "")
+    payload = json.loads(body or b"{}")
+    if event == "pull_request" and payload.get("action") == "opened":
+        pr = payload.get("pull_request") or {}
+        bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+        chat_id = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "")
+        if bot_token and chat_id:
+            _post_json(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": f"PR aberto: {pr.get('title', '')}\n{pr.get('html_url', '')}",
+                },
+            )
+    return {"ok": True}
