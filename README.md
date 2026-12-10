@@ -45,6 +45,7 @@ Confiabilidade e segurança:
 - Mensagens longas são divididas antes de enviar ao Telegram.
 - Comandos desconhecidos não criam issues por engano.
 - O placeholder `Working...` do opencode é ignorado; se o evento `edited` chegar desatualizado, a resposta final é relida pela API do GitHub e não é reenviada em duplicidade.
+- Quando o fluxo do opencode falha (`workflow_run` com `failure`, `timed_out` ou `action_required`), o bot avisa no Telegram com o título da execução e o link do run.
 
 ## App base
 

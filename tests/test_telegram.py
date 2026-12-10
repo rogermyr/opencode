@@ -315,6 +315,58 @@ class PureFunctionTests(unittest.TestCase):
         }
         self.assertEqual(github_event_message("pull_request", merged), "PR mergeado: PR\nhttps://x/1")
 
+    def test_github_event_message_for_failed_workflow_run(self):
+        payload = {
+            "action": "completed",
+            "workflow_run": {
+                "name": "opencode",
+                "conclusion": "failure",
+                "display_title": "Corrigir login",
+                "html_url": "https://github.com/r/r/actions/runs/1",
+            },
+        }
+        message = github_event_message("workflow_run", payload)
+        self.assertIn("falhou", message)
+        self.assertIn("Corrigir login", message)
+        self.assertIn("actions/runs/1", message)
+
+    def test_github_event_message_ignores_successful_or_foreign_workflow(self):
+        base = {
+            "name": "opencode",
+            "conclusion": "success",
+            "html_url": "https://x/1",
+        }
+        self.assertIsNone(
+            github_event_message(
+                "workflow_run", {"action": "completed", "workflow_run": base}
+            )
+        )
+        self.assertIsNone(
+            github_event_message(
+                "workflow_run",
+                {
+                    "action": "completed",
+                    "workflow_run": {
+                        "name": "deploy",
+                        "conclusion": "failure",
+                        "html_url": "https://x/1",
+                    },
+                },
+            )
+        )
+        self.assertIsNone(
+            github_event_message(
+                "workflow_run",
+                {
+                    "action": "requested",
+                    "workflow_run": {
+                        "name": "opencode",
+                        "conclusion": "failure",
+                    },
+                },
+            )
+        )
+
     def test_split_message_respects_limit(self):
         chunks = split_message("a" * 5000, limit=4096)
         self.assertEqual(len(chunks), 2)
@@ -780,11 +832,11 @@ class GithubWebhookTests(unittest.TestCase):
     def setUp(self):
         index._sent_answers.clear()
 
-    def _delivery(self, payload):
+    def _delivery(self, payload, event="issue_comment"):
         raw = json.dumps(payload).encode()
         secret = "s3cr3t"
         signature = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
-        headers = {"x-hub-signature-256": signature, "x-github-event": "issue_comment"}
+        headers = {"x-hub-signature-256": signature, "x-github-event": event}
         return raw, headers, secret
 
     def test_edited_stale_placeholder_sends_fresh_answer(self):
@@ -864,6 +916,34 @@ class GithubWebhookTests(unittest.TestCase):
         self.assertEqual(first, {"ok": True})
         self.assertEqual(second, {"ok": True, "duplicate": True})
         self.assertEqual(len(sent), 1)
+
+    def test_failed_opencode_workflow_notifies_telegram(self):
+        payload = {
+            "action": "completed",
+            "workflow_run": {
+                "name": "opencode",
+                "conclusion": "failure",
+                "display_title": "Corrigir login",
+                "html_url": "https://github.com/r/r/actions/runs/1",
+            },
+        }
+        raw, headers, secret = self._delivery(payload, event="workflow_run")
+        sent = []
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: sent.append(payload) or {}
+        ):
+            result = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(len(sent), 1)
+        self.assertIn("falhou", sent[0]["text"])
+        self.assertIn("Corrigir login", sent[0]["text"])
+        self.assertIn("actions/runs/1", sent[0]["text"])
 
 
 if __name__ == "__main__":
