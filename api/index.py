@@ -16,6 +16,19 @@ REPOS = {
     "licitaradar-worker": "rogermyr/vercel_saas",
 }
 
+HELP_TEXT = (
+    "Como usar o bot:\n"
+    "- Envie uma tarefa para criar uma issue no repositorio padrao.\n"
+    "- Use /opencode <tarefa> para o repositorio opencode.\n"
+    "- Use /licitaradar-frontend <tarefa>, /licitaradar-backend <tarefa> "
+    "ou /licitaradar-worker <tarefa> para os outros repositorios.\n"
+    "- Envie /ajuda para ver esta mensagem."
+)
+
+
+def is_help_command(text: str) -> bool:
+    return text.strip() == "/ajuda"
+
 
 def parse_command(text: str) -> tuple[str, str]:
     """Retorna (repo, tarefa). Sem prefixo conhecido, usa o repo padrao."""
@@ -72,13 +85,6 @@ async def telegram_webhook(
         print(f"telegram: ignorado user_id={user_id} texto={bool(text)}", flush=True)
         return {"ok": True}
 
-    print(f"telegram: tarefa aceita user_id={user_id}", flush=True)
-    repo, task = parse_command(text.removeprefix("/opencode").strip() or text)
-    github_token = os.environ["GITHUB_TOKEN"]
-    headers = {
-        "Authorization": f"Bearer {github_token}",
-        "Accept": "application/vnd.github+json",
-    }
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 
     def notify(text: str) -> None:
@@ -90,6 +96,19 @@ async def telegram_webhook(
                 )
             except Exception as exc:  # noqa: BLE001
                 print(f"telegram: falha ao responder: {exc}", flush=True)
+
+    if is_help_command(text):
+        print(f"telegram: ajuda solicitada user_id={user_id}", flush=True)
+        notify(HELP_TEXT)
+        return {"ok": True, "help": True}
+
+    print(f"telegram: tarefa aceita user_id={user_id}", flush=True)
+    repo, task = parse_command(text.removeprefix("/opencode").strip() or text)
+    github_token = os.environ["GITHUB_TOKEN"]
+    headers = {
+        "Authorization": f"Bearer {github_token}",
+        "Accept": "application/vnd.github+json",
+    }
 
     try:
         issue = _post_json(
