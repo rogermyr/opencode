@@ -43,6 +43,7 @@ Confiabilidade e segurança:
 - O segredo do webhook é comparado em tempo constante.
 - Mensagens longas são divididas antes de enviar ao Telegram.
 - Comandos desconhecidos não criam issues por engano.
+- O placeholder `Working...` do opencode é ignorado; se o evento `edited` chegar desatualizado, a resposta final é relida pela API do GitHub e não é reenviada em duplicidade.
 
 ## App base
 

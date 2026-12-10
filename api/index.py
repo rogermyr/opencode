@@ -425,6 +425,93 @@ def _github_error_message(exc: Exception) -> str:
     return "Erro inesperado ao consultar o GitHub."
 
 
+_MARKDOWN_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_WORKING_TEXT = {"working", "working on it", "processando", "em andamento"}
+
+
+def strip_markdown_links(text: str) -> str:
+    """Troca [texto](url) por texto, para comparar o conteudo real da mensagem."""
+    return _MARKDOWN_LINK.sub(r"\1", text or "").strip()
+
+
+def is_working_placeholder(body: str) -> bool:
+    """Detecta o comentario provisorio do opencode ("Working...").
+
+    A acao do opencode publica exatamente "Working..." (as vezes como
+    "[Working...](link)" ou "Working…") e depois edita o mesmo comentario
+    com a resposta final. Esse placeholder nunca deve virar resposta.
+    """
+    text = strip_markdown_links(body)
+    if not text:
+        return True
+    first = text.splitlines()[0].strip()
+    plain = first.strip(" .…!•-").strip().lower()
+    return plain in _WORKING_TEXT
+
+
+def is_question_issue(issue: dict) -> bool:
+    """Identifica a issue de /pergunta pela label ou pelo titulo."""
+    labels = {
+        str(label.get("name", "")).strip().lower()
+        for label in issue.get("labels") or []
+    }
+    if QUESTION_LABEL in labels:
+        return True
+    title = str(issue.get("title", "")).strip().lower()
+    return title.startswith("pergunta:")
+
+
+def refresh_edited_comment(payload: dict) -> dict:
+    """Busca o corpo atual do comentario editado.
+
+    O payload de "edited" pode chegar com o corpo antigo (o placeholder
+    "Working...") por atraso de propagacao do GitHub. Quando isso acontece,
+    buscamos o comentario na API para nao perder a resposta final.
+    """
+    comment = payload.get("comment") or {}
+    body = (comment.get("body") or "").strip()
+    if body and not is_working_placeholder(body):
+        return payload
+    url = str(comment.get("url") or "")
+    headers = github_headers()
+    if not headers or not url.startswith(f"{GITHUB_API}/"):
+        return payload
+    try:
+        fresh = _get_json(url, headers)
+    except Exception as exc:  # noqa: BLE001
+        print(f"github: falha ao atualizar comentario: {exc}", flush=True)
+        return payload
+    fresh_body = (fresh.get("body") or "").strip() if isinstance(fresh, dict) else ""
+    if not fresh_body:
+        return payload
+    return {**payload, "comment": {**comment, "body": fresh_body}}
+
+
+_sent_answers: dict[str, float] = {}
+ANSWER_DEDUPE_TTL = 10 * 60
+
+
+def should_forward_answer(comment: dict, now: float | None = None) -> bool:
+    """Evita mandar a mesma resposta duas vezes para o Telegram."""
+    comment_id = comment.get("id")
+    body = (comment.get("body") or "").strip()
+    if comment_id is None or not body:
+        return True
+    key = f"{comment_id}:{hashlib.sha256(body.encode()).hexdigest()}"
+    now = now or time.time()
+    with _state_lock:
+        while _sent_answers:
+            oldest = next(iter(_sent_answers))
+            expired = now - _sent_answers[oldest] > ANSWER_DEDUPE_TTL
+            if not expired and len(_sent_answers) < SEEN_UPDATES_MAX:
+                break
+            del _sent_answers[oldest]
+        if key in _sent_answers:
+            return False
+        _sent_answers[key] = now
+        return True
+
+
 def github_event_message(event: str, payload: dict) -> str | None:
     """Monta a mensagem para o Telegram a partir de um evento do GitHub."""
     if event == "pull_request":
@@ -437,18 +524,17 @@ def github_event_message(event: str, payload: dict) -> str | None:
         return None
 
     if event == "issue_comment":
-        # O opencode publica "[Working...]" e depois edita o mesmo comentario
+        # O opencode publica "Working..." e depois edita o mesmo comentario
         # com a resposta final; por isso os eventos "edited" tambem importam.
         if payload.get("action") not in {"created", "edited"}:
             return None
         issue = payload.get("issue") or {}
-        labels = {str(label.get("name", "")).lower() for label in issue.get("labels") or []}
-        if QUESTION_LABEL not in labels:
+        if not is_question_issue(issue):
             return None
         body = ((payload.get("comment") or {}).get("body") or "").strip()
         if not body or body.startswith("/opencode") or body.startswith("/oc"):
             return None
-        if body.startswith("[Working...]") or body.startswith("[Working…]"):
+        if is_working_placeholder(body):
             return None
         title = issue.get("title", "")
         return f"Resposta do opencode para \"{title}\":\n\n{body}"
@@ -664,9 +750,15 @@ async def github_webhook(request: Request):
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "")
 
+    if event == "issue_comment" and payload.get("action") == "edited":
+        payload = refresh_edited_comment(payload)
+
     message = github_event_message(event, payload)
 
     if message and bot_token and chat_id:
+        if not should_forward_answer(payload.get("comment") or {}):
+            print("github: resposta duplicada ignorada", flush=True)
+            return {"ok": True, "duplicate": True}
         try:
             send_message(bot_token, int(chat_id), message)
         except Exception as exc:  # noqa: BLE001

@@ -1,4 +1,7 @@
 import asyncio
+import hashlib
+import hmac
+import json
 import os
 import sys
 import unittest
@@ -56,10 +59,14 @@ from api.index import (
     format_status,
     github_event_message,
     is_help_command,
+    is_question_issue,
+    is_working_placeholder,
     parse_command,
     parse_issue_ref,
     rate_limited,
+    refresh_edited_comment,
     resolve_repo,
+    should_forward_answer,
     split_command,
     split_message,
     telegram_payload,
@@ -205,6 +212,73 @@ class PureFunctionTests(unittest.TestCase):
             "comment": {"body": "[Working...](https://github.com/r/r/actions/runs/1)"},
         }
         self.assertIsNone(github_event_message("issue_comment", payload))
+
+    def test_working_placeholder_variants(self):
+        for body in ["Working...", "Working…", "[Working...](https://x/1)", " working... ", "WORKING"]:
+            self.assertTrue(is_working_placeholder(body), body)
+        for body in ["A resposta e 42.", "Working with files is fine", ""]:
+            if body:
+                self.assertFalse(is_working_placeholder(body), body)
+
+    def test_github_event_message_ignores_plain_working_placeholder(self):
+        payload = {
+            "action": "created",
+            "issue": {"title": "Pergunta: Como?", "labels": [{"name": "pergunta"}]},
+            "comment": {"body": "Working..."},
+        }
+        self.assertIsNone(github_event_message("issue_comment", payload))
+
+    def test_question_issue_detected_by_title_without_label(self):
+        self.assertTrue(is_question_issue({"title": "Pergunta: Como?", "labels": []}))
+        self.assertFalse(is_question_issue({"title": "Corrigir login", "labels": []}))
+        payload = {
+            "action": "created",
+            "issue": {"title": "Pergunta: Como?", "labels": []},
+            "comment": {"body": "A resposta e 42."},
+        }
+        self.assertEqual(
+            github_event_message("issue_comment", payload),
+            'Resposta do opencode para "Pergunta: Como?":\n\nA resposta e 42.',
+        )
+
+    def test_refresh_edited_comment_uses_fresh_body_for_stale_payload(self):
+        payload = {
+            "action": "edited",
+            "issue": {"title": "Pergunta: Como?", "labels": [{"name": "pergunta"}]},
+            "comment": {
+                "id": 1,
+                "body": "Working...",
+                "url": f"{index.GITHUB_API}/repos/r/r/issues/comments/1",
+            },
+        }
+        env = {"GITHUB_TOKEN": "gh"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: {"body": "A resposta final e 42."}
+        ):
+            refreshed = refresh_edited_comment(payload)
+        self.assertEqual(refreshed["comment"]["body"], "A resposta final e 42.")
+        self.assertEqual(
+            github_event_message("issue_comment", refreshed),
+            'Resposta do opencode para "Pergunta: Como?":\n\nA resposta final e 42.',
+        )
+
+    def test_refresh_edited_comment_keeps_real_answer_without_fetch(self):
+        payload = {
+            "action": "edited",
+            "issue": {"title": "Pergunta: Como?", "labels": [{"name": "pergunta"}]},
+            "comment": {"id": 1, "body": "A resposta e 42.", "url": "https://x/1"},
+        }
+        with mock.patch.object(index, "_get_json", lambda *a, **k: self.fail("nao deveria buscar")):
+            self.assertIs(refresh_edited_comment(payload), payload)
+
+    def test_should_forward_answer_deduplicates_same_body(self):
+        index._sent_answers.clear()
+        comment = {"id": 10, "body": "A resposta e 42."}
+        self.assertTrue(should_forward_answer(comment, now=1000))
+        self.assertFalse(should_forward_answer(comment, now=1001))
+        changed = {"id": 10, "body": "A resposta final e 42."}
+        self.assertTrue(should_forward_answer(changed, now=1002))
+        self.assertTrue(should_forward_answer({"body": "sem id"}, now=1003))
 
     def test_github_event_message_ignores_deleted_comment(self):
         payload = {
@@ -521,6 +595,80 @@ class WebhookTests(unittest.TestCase):
             result = run_webhook(build_update("corrigir algo"))
         self.assertEqual(result, {"ok": False, "stage": "config"})
         self.assertIn("GITHUB_TOKEN", posted[0]["text"])
+
+
+class FakeGithubRequest:
+    def __init__(self, raw_body, headers):
+        self._body = raw_body
+        self.headers = headers
+
+    async def body(self):
+        return self._body
+
+
+class GithubWebhookTests(unittest.TestCase):
+    def setUp(self):
+        index._sent_answers.clear()
+
+    def _delivery(self, payload):
+        raw = json.dumps(payload).encode()
+        secret = "s3cr3t"
+        signature = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+        headers = {"x-hub-signature-256": signature, "x-github-event": "issue_comment"}
+        return raw, headers, secret
+
+    def test_edited_stale_placeholder_sends_fresh_answer(self):
+        payload = {
+            "action": "edited",
+            "issue": {"title": "Pergunta: Como?", "labels": [{"name": "pergunta"}]},
+            "comment": {
+                "id": 1,
+                "body": "Working...",
+                "url": f"{index.GITHUB_API}/repos/r/r/issues/comments/1",
+            },
+        }
+        raw, headers, secret = self._delivery(payload)
+        sent = []
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "GITHUB_TOKEN": "gh",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: {"body": "A resposta final e 42."}
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: sent.append(payload) or {}
+        ):
+            result = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(len(sent), 1)
+        self.assertIn("A resposta final e 42.", sent[0]["text"])
+        self.assertNotIn("Working", sent[0]["text"])
+
+    def test_duplicate_answer_delivery_is_sent_once(self):
+        payload = {
+            "action": "created",
+            "issue": {"title": "Pergunta: Como?", "labels": [{"name": "pergunta"}]},
+            "comment": {"id": 7, "body": "A resposta e 42."},
+        }
+        raw, headers, secret = self._delivery(payload)
+        sent = []
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: sent.append(payload) or {}
+        ):
+            first = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+            second = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(first, {"ok": True})
+        self.assertEqual(second, {"ok": True, "duplicate": True})
+        self.assertEqual(len(sent), 1)
 
 
 if __name__ == "__main__":
