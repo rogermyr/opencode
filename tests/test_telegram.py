@@ -63,6 +63,7 @@ from api.index import (
     is_question_issue,
     is_repo_selection,
     is_working_placeholder,
+    markdown_to_telegram_html,
     parse_command,
     parse_issue_ref,
     parse_repo_selection,
@@ -326,6 +327,28 @@ class PureFunctionTests(unittest.TestCase):
         self.assertTrue(with_url["disable_web_page_preview"])
         with_reply = telegram_payload(7, "oi", reply_to=99)
         self.assertEqual(with_reply["reply_to_message_id"], 99)
+        with_mode = telegram_payload(7, "oi", parse_mode="HTML")
+        self.assertEqual(with_mode["parse_mode"], "HTML")
+
+    def test_markdown_to_telegram_html_renders_headers_and_bold(self):
+        html = markdown_to_telegram_html("## Estrutura do projeto\n\nUse **FastAPI** para servir.")
+        self.assertIn("<b>Estrutura do projeto</b>", html)
+        self.assertIn("<b>FastAPI</b>", html)
+        self.assertNotIn("##", html)
+        self.assertNotIn("**", html)
+
+    def test_markdown_to_telegram_html_escapes_and_keeps_code(self):
+        html = markdown_to_telegram_html("Use `<tag>` e:\n\n```\nif a < b:\n    pass\n```")
+        self.assertIn("<code>&lt;tag&gt;</code>", html)
+        self.assertIn("<pre>", html)
+        self.assertIn("if a &lt; b:", html)
+        self.assertNotIn("<tag>", html)
+
+    def test_markdown_to_telegram_html_converts_links_and_bullets(self):
+        html = markdown_to_telegram_html("- veja [doc](https://example.com/a)\n- próximo")
+        self.assertIn('<a href="https://example.com/a">doc</a>', html)
+        self.assertIn("• veja", html)
+        self.assertIn("• próximo", html)
 
     def test_format_repo_list(self):
         text = format_repo_list()
@@ -793,6 +816,31 @@ class GithubWebhookTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertIn("A resposta final e 42.", sent[0]["text"])
         self.assertNotIn("Working", sent[0]["text"])
+
+    def test_forwarded_answer_uses_telegram_html_formatting(self):
+        payload = {
+            "action": "created",
+            "issue": {"title": "Pergunta: Como?", "labels": [{"name": "pergunta"}]},
+            "comment": {"id": 8, "body": "## Resumo\n\nUse **FastAPI** e `urllib`."},
+        }
+        raw, headers, secret = self._delivery(payload)
+        sent = []
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: sent.append(payload) or {}
+        ):
+            result = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(sent[0]["parse_mode"], "HTML")
+        self.assertIn("<b>Resumo</b>", sent[0]["text"])
+        self.assertIn("<b>FastAPI</b>", sent[0]["text"])
+        self.assertIn("<code>urllib</code>", sent[0]["text"])
+        self.assertNotIn("**", sent[0]["text"])
 
     def test_duplicate_answer_delivery_is_sent_once(self):
         payload = {
