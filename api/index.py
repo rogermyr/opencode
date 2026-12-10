@@ -9,6 +9,22 @@ app = FastAPI(title="opencode")
 
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "rogermyr/opencode")
 
+REPOS = {
+    "opencode": "rogermyr/opencode",
+    "licitaradar-frontend": "rogermyr/licita-frontend-vercel",
+    "licitaradar-backend": "rogermyr/licita_backend_vercel",
+    "licitaradar-worker": "rogermyr/vercel_saas",
+}
+
+
+def parse_command(text: str) -> tuple[str, str]:
+    """Retorna (repo, tarefa). Sem prefixo conhecido, usa o repo padrao."""
+    first, _, rest = text.partition(" ")
+    alias = first.removeprefix("/").lower()
+    if alias in REPOS and rest.strip():
+        return REPOS[alias], rest.strip()
+    return GITHUB_REPO, text
+
 
 def _post_json(url: str, payload: dict, headers: dict | None = None) -> dict:
     request = urllib.request.Request(
@@ -57,7 +73,7 @@ async def telegram_webhook(
         return {"ok": True}
 
     print(f"telegram: tarefa aceita user_id={user_id}", flush=True)
-    task = text.removeprefix("/opencode").strip() or text
+    repo, task = parse_command(text.removeprefix("/opencode").strip() or text)
     github_token = os.environ["GITHUB_TOKEN"]
     headers = {
         "Authorization": f"Bearer {github_token}",
@@ -77,12 +93,12 @@ async def telegram_webhook(
 
     try:
         issue = _post_json(
-            f"https://api.github.com/repos/{GITHUB_REPO}/issues",
+            f"https://api.github.com/repos/{repo}/issues",
             {"title": task[:120], "body": f"Tarefa enviada pelo Telegram:\n\n{task}"},
             headers,
         )
         _post_json(
-            f"https://api.github.com/repos/{GITHUB_REPO}/issues/{issue['number']}/comments",
+            f"https://api.github.com/repos/{repo}/issues/{issue['number']}/comments",
             {"body": f"/opencode {task}"},
             headers,
         )
