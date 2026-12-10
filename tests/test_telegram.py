@@ -45,6 +45,8 @@ import api.index as index
 from api.index import (
     HELP_TEXT,
     build_issue_payload,
+    build_question_comment,
+    build_question_payload,
     claim_update,
     extract_context,
     extract_task,
@@ -52,6 +54,7 @@ from api.index import (
     format_pulls,
     format_repo_list,
     format_status,
+    github_event_message,
     is_help_command,
     parse_command,
     parse_issue_ref,
@@ -116,6 +119,7 @@ class PureFunctionTests(unittest.TestCase):
         self.assertIn("🚀", HELP_TEXT)
         self.assertIn("📁", HELP_TEXT)
         self.assertIn("/status", HELP_TEXT)
+        self.assertIn("/pergunta", HELP_TEXT)
         self.assertLessEqual(len(HELP_TEXT), index.MAX_MESSAGE_LENGTH)
 
     def test_is_help_command(self):
@@ -159,6 +163,52 @@ class PureFunctionTests(unittest.TestCase):
         payload = build_issue_payload("Corrigir README")
         self.assertEqual(payload["title"], "Corrigir README")
         self.assertIn("Corrigir README", payload["body"])
+
+    def test_build_question_payload_marks_label_and_title(self):
+        payload = build_question_payload("Como funciona o webhook?\nQuero detalhes")
+        self.assertEqual(payload["title"], "Pergunta: Como funciona o webhook?")
+        self.assertEqual(payload["labels"], [index.QUESTION_LABEL])
+        self.assertIn("Quero detalhes", payload["body"])
+
+    def test_build_question_comment_asks_without_pr(self):
+        comment = build_question_comment("Como funciona o webhook?")
+        self.assertTrue(comment["body"].startswith("/opencode "))
+        self.assertIn("sem abrir pull request", comment["body"])
+        self.assertIn("Como funciona o webhook?", comment["body"])
+
+    def test_github_event_message_for_question_answer(self):
+        payload = {
+            "action": "created",
+            "issue": {"title": "Pergunta: Como?", "labels": [{"name": "pergunta"}]},
+            "comment": {"body": "A resposta e 42."},
+        }
+        self.assertEqual(
+            github_event_message("issue_comment", payload),
+            'Resposta do opencode para "Pergunta: Como?":\n\nA resposta e 42.',
+        )
+
+    def test_github_event_message_ignores_commands_and_other_issues(self):
+        command_payload = {
+            "action": "created",
+            "issue": {"title": "Pergunta: Como?", "labels": [{"name": "pergunta"}]},
+            "comment": {"body": "/opencode responder"},
+        }
+        self.assertIsNone(github_event_message("issue_comment", command_payload))
+        other_payload = {
+            "action": "created",
+            "issue": {"title": "Issue normal", "labels": []},
+            "comment": {"body": "oi"},
+        }
+        self.assertIsNone(github_event_message("issue_comment", other_payload))
+
+    def test_github_event_message_for_pull_requests(self):
+        opened = {"action": "opened", "pull_request": {"title": "PR", "html_url": "https://x/1"}}
+        self.assertEqual(github_event_message("pull_request", opened), "PR aberto: PR\nhttps://x/1")
+        merged = {
+            "action": "closed",
+            "pull_request": {"title": "PR", "html_url": "https://x/1", "merged": True},
+        }
+        self.assertEqual(github_event_message("pull_request", merged), "PR mergeado: PR\nhttps://x/1")
 
     def test_split_message_respects_limit(self):
         chunks = split_message("a" * 5000, limit=4096)
@@ -294,6 +344,50 @@ class WebhookTests(unittest.TestCase):
 
         issue_call = [c for c in calls if c[0].endswith("/issues")][0]
         self.assertIn("erro no login", issue_call[1]["body"])
+
+    def test_question_command_creates_labeled_issue_without_pr(self):
+        calls = []
+
+        def fake_post_json(url, payload, headers=None):
+            calls.append((url, payload, headers))
+            if url.endswith("/issues"):
+                return {"number": 9, "html_url": "https://github.com/r/r/issues/9"}
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
+            result = run_webhook(build_update("/pergunta licitaradar-frontend como funciona?", message_id=55))
+
+        repo = index.REPOS["licitaradar-frontend"]
+        self.assertEqual(
+            result,
+            {"ok": True, "command": "pergunta", "repo": repo, "issue": "https://github.com/r/r/issues/9"},
+        )
+        issue_calls = [c for c in calls if c[0].endswith("/issues")]
+        comment_calls = [c for c in calls if c[0].endswith("/comments")]
+        self.assertEqual(len(issue_calls), 1)
+        self.assertEqual(issue_calls[0][1]["labels"], [index.QUESTION_LABEL])
+        self.assertIn("como funciona?", issue_calls[0][1]["body"])
+        self.assertEqual(len(comment_calls), 1)
+        self.assertTrue(comment_calls[0][1]["body"].startswith("/opencode "))
+        self.assertIn("sem abrir pull request", comment_calls[0][1]["body"])
+        send_calls = [c for c in calls if "sendMessage" in c[0]]
+        self.assertEqual(len(send_calls), 1)
+        self.assertEqual(send_calls[0][1]["reply_to_message_id"], 55)
+
+    def test_question_command_without_text_does_not_call_github(self):
+        posted = []
+        env = {"TELEGRAM_ALLOWED_USER_ID": "42", "TELEGRAM_BOT_TOKEN": "token", "GITHUB_TOKEN": "gh"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: posted.append(url) or {}
+        ):
+            result = run_webhook(build_update("/pergunta"))
+        self.assertEqual(result, {"ok": False, "stage": "empty"})
+        self.assertTrue(all("github.com" not in url for url in posted))
 
     def test_status_command_reads_github(self):
         posted = []
