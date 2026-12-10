@@ -2,6 +2,10 @@
 
 Fluxo 100% gratuito, sem cartão de crédito, para comandar o opencode pelo Telegram, sem usar o PC.
 
+## Como usar
+
+Basta enviar a tarefa para o bot no Telegram. Ele cuida do resto: abre o PR e devolve o link no chat.
+
 ## Fluxo planejado
 
 Telegram -> rota de API na Vercel (`/api/telegram`) -> comentário `/opencode <tarefa>` em uma issue do GitHub -> opencode roda no GitHub Actions -> abre PR -> Vercel gera o preview e o Neon cria uma branch de banco -> o link do PR volta para o Telegram.
