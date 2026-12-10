@@ -54,6 +54,7 @@ from api.index import (
     format_status,
     is_help_command,
     parse_command,
+    parse_issue_ref,
     rate_limited,
     resolve_repo,
     split_command,
@@ -127,6 +128,20 @@ class PureFunctionTests(unittest.TestCase):
         self.assertEqual(resolve_repo("outro/repo corrigir"), ("outro/repo", "corrigir"))
         self.assertEqual(resolve_repo("corrigir algo"), (index.GITHUB_REPO, "corrigir algo"))
         self.assertEqual(resolve_repo(""), (index.GITHUB_REPO, ""))
+
+    def test_parse_issue_ref(self):
+        repo, number, comment = parse_issue_ref("123")
+        self.assertEqual((repo, number, comment), (index.GITHUB_REPO, 123, ""))
+        self.assertEqual(parse_issue_ref("#45 corrigido"), (index.GITHUB_REPO, 45, "corrigido"))
+        self.assertEqual(
+            parse_issue_ref("licitaradar-backend #7 duplicada"),
+            (index.REPOS["licitaradar-backend"], 7, "duplicada"),
+        )
+        self.assertEqual(
+            parse_issue_ref("outro/repo 9"),
+            ("outro/repo", 9, ""),
+        )
+        self.assertEqual(parse_issue_ref("sem numero"), (index.GITHUB_REPO, None, "sem numero"))
 
     def test_build_issue_payload_uses_first_line_as_title(self):
         payload = build_issue_payload("Corrigir login\nPassos para reproduzir\n- abrir app")
@@ -297,6 +312,48 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual(result, {"ok": True, "command": "status", "repo": index.REPOS["licitaradar-frontend"]})
         self.assertEqual(len(posted), 1)
         self.assertIn("Status de", posted[0][1]["text"])
+
+    def test_close_command_closes_issue(self):
+        comments = []
+        patches = []
+
+        def fake_post_json(url, payload, headers=None):
+            comments.append((url, payload))
+            return {}
+
+        def fake_patch_json(url, payload, headers=None):
+            patches.append((url, payload))
+            return {"number": 12, "html_url": "https://github.com/r/r/issues/12", "state": "closed"}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", fake_post_json
+        ), mock.patch.object(index, "_patch_json", fake_patch_json):
+            result = run_webhook(build_update("/fechar licitaradar-frontend #12 resolvida", message_id=30))
+
+        repo = index.REPOS["licitaradar-frontend"]
+        self.assertEqual(
+            result,
+            {"ok": True, "command": "fechar", "repo": repo, "issue": "https://github.com/r/r/issues/12"},
+        )
+        self.assertEqual(patches, [(f"{index.GITHUB_API}/repos/{repo}/issues/12", {"state": "closed"})])
+        comment_calls = [c for c in comments if c[0].endswith("/comments")]
+        self.assertEqual(len(comment_calls), 1)
+        self.assertEqual(comment_calls[0][1], {"body": "resolvida"})
+
+    def test_close_command_without_number_does_not_call_github(self):
+        posted = []
+        env = {"TELEGRAM_ALLOWED_USER_ID": "42", "TELEGRAM_BOT_TOKEN": "token", "GITHUB_TOKEN": "gh"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: posted.append(url) or {}
+        ), mock.patch.object(index, "_patch_json", lambda *a, **k: self.fail("nao deveria encerrar")):
+            result = run_webhook(build_update("/fechar sem numero"))
+        self.assertEqual(result, {"ok": False, "stage": "empty"})
+        self.assertTrue(all("github.com" not in url for url in posted))
 
     def test_unknown_command_does_not_create_issue(self):
         posted = []
