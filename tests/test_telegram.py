@@ -187,6 +187,33 @@ class PureFunctionTests(unittest.TestCase):
             'Resposta do opencode para "Pergunta: Como?":\n\nA resposta e 42.',
         )
 
+    def test_github_event_message_for_edited_question_answer(self):
+        payload = {
+            "action": "edited",
+            "issue": {"title": "Pergunta: Como?", "labels": [{"name": "pergunta"}]},
+            "comment": {"body": "A resposta final e 42."},
+        }
+        self.assertEqual(
+            github_event_message("issue_comment", payload),
+            'Resposta do opencode para "Pergunta: Como?":\n\nA resposta final e 42.',
+        )
+
+    def test_github_event_message_ignores_working_placeholder(self):
+        payload = {
+            "action": "created",
+            "issue": {"title": "Pergunta: Como?", "labels": [{"name": "pergunta"}]},
+            "comment": {"body": "[Working...](https://github.com/r/r/actions/runs/1)"},
+        }
+        self.assertIsNone(github_event_message("issue_comment", payload))
+
+    def test_github_event_message_ignores_deleted_comment(self):
+        payload = {
+            "action": "deleted",
+            "issue": {"title": "Pergunta: Como?", "labels": [{"name": "pergunta"}]},
+            "comment": {"body": "A resposta e 42."},
+        }
+        self.assertIsNone(github_event_message("issue_comment", payload))
+
     def test_github_event_message_ignores_commands_and_other_issues(self):
         command_payload = {
             "action": "created",

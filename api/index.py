@@ -437,7 +437,9 @@ def github_event_message(event: str, payload: dict) -> str | None:
         return None
 
     if event == "issue_comment":
-        if payload.get("action") != "created":
+        # O opencode publica "[Working...]" e depois edita o mesmo comentario
+        # com a resposta final; por isso os eventos "edited" tambem importam.
+        if payload.get("action") not in {"created", "edited"}:
             return None
         issue = payload.get("issue") or {}
         labels = {str(label.get("name", "")).lower() for label in issue.get("labels") or []}
@@ -445,6 +447,8 @@ def github_event_message(event: str, payload: dict) -> str | None:
             return None
         body = ((payload.get("comment") or {}).get("body") or "").strip()
         if not body or body.startswith("/opencode") or body.startswith("/oc"):
+            return None
+        if body.startswith("[Working...]") or body.startswith("[Working…]"):
             return None
         title = issue.get("title", "")
         return f"Resposta do opencode para \"{title}\":\n\n{body}"
