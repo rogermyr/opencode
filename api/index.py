@@ -26,6 +26,12 @@ REPOS = {
 HELP_COMMANDS = {"ajuda", "help", "start", "comandos"}
 CREATE_COMMANDS = {"issue", "nova", "new", "criar", "task", "tarefa"}
 CLOSE_COMMANDS = {"fechar", "encerrar", "close", "fecha"}
+QUESTION_COMMANDS = {"pergunta", "perguntar", "question", "ask", "duvida"}
+QUESTION_LABEL = "pergunta"
+QUESTION_INSTRUCTION = (
+    "Responda apenas com a resposta, em portugues, sem alterar arquivos "
+    "e sem abrir pull request. Pergunta: "
+)
 REPO_PATTERN = re.compile(r"^[\w.-]+/[\w.-]+$")
 COMMAND_PATTERN = re.compile(r"^[a-z0-9_-]+$")
 ISSUE_REF_PATTERN = re.compile(r"^#?(\d+)$")
@@ -70,6 +76,7 @@ HELP_TEXT = (
     "• /status [repo] — resumo de issues e PRs abertos\n"
     "• /issues [repo] — lista as issues abertas\n"
     "• /prs [repo] — lista os PRs abertos\n"
+    "• /pergunta [repo] <pergunta> — o opencode responde sem abrir PR\n"
     "\n"
     "━━━━━━━━━━━━━━━━━━━━\n"
     "⚙️ UTILITÁRIOS\n"
@@ -276,6 +283,37 @@ def create_issue(repo: str, task: str, headers: dict) -> dict:
     return issue
 
 
+def build_question_payload(question: str) -> dict:
+    """Primeira linha vira titulo; o restante vira corpo da issue de pergunta."""
+    question = (question or "").strip()
+    first, _, _ = question.partition("\n")
+    title = f"Pergunta: {first.strip() or question}"[:120]
+    return {
+        "title": title,
+        "body": f"Pergunta enviada pelo Telegram:\n\n{question}",
+        "labels": [QUESTION_LABEL],
+    }
+
+
+def build_question_comment(question: str) -> dict:
+    """Comentario que dispara o opencode apenas para responder, sem abrir PR."""
+    return {"body": f"/opencode {QUESTION_INSTRUCTION}{question}"}
+
+
+def create_question_issue(repo: str, question: str, headers: dict) -> dict:
+    issue = _post_json(
+        f"{GITHUB_API}/repos/{repo}/issues",
+        build_question_payload(question),
+        headers,
+    )
+    _post_json(
+        f"{GITHUB_API}/repos/{repo}/issues/{issue['number']}/comments",
+        build_question_comment(question),
+        headers,
+    )
+    return issue
+
+
 def close_issue(repo: str, number: int, headers: dict, comment: str = "") -> dict:
     """Comenta (opcionalmente) e encerra a issue informada."""
     comment = (comment or "").strip()
@@ -385,6 +423,33 @@ def _github_error_message(exc: Exception) -> str:
     if isinstance(exc, urllib.error.HTTPError):
         return f"Erro ao consultar o GitHub: HTTP {exc.code}. Verifique o GITHUB_TOKEN."
     return "Erro inesperado ao consultar o GitHub."
+
+
+def github_event_message(event: str, payload: dict) -> str | None:
+    """Monta a mensagem para o Telegram a partir de um evento do GitHub."""
+    if event == "pull_request":
+        pr = payload.get("pull_request") or {}
+        action = payload.get("action")
+        if action == "opened":
+            return f"PR aberto: {pr.get('title', '')}\n{pr.get('html_url', '')}"
+        if action == "closed" and pr.get("merged"):
+            return f"PR mergeado: {pr.get('title', '')}\n{pr.get('html_url', '')}"
+        return None
+
+    if event == "issue_comment":
+        if payload.get("action") != "created":
+            return None
+        issue = payload.get("issue") or {}
+        labels = {str(label.get("name", "")).lower() for label in issue.get("labels") or []}
+        if QUESTION_LABEL not in labels:
+            return None
+        body = ((payload.get("comment") or {}).get("body") or "").strip()
+        if not body or body.startswith("/opencode") or body.startswith("/oc"):
+            return None
+        title = issue.get("title", "")
+        return f"Resposta do opencode para \"{title}\":\n\n{body}"
+
+    return None
 
 
 @app.get("/")
@@ -499,6 +564,44 @@ async def telegram_webhook(
             "issue": issue.get("html_url"),
         }
 
+    if command in QUESTION_COMMANDS:
+        repo, question = resolve_repo(args)
+        if ctx["reply_text"]:
+            question = f"{question}\n\nContexto (mensagem respondida):\n{ctx['reply_text']}"
+        if not question.strip():
+            notify(
+                "Envie a pergunta junto com o comando, por exemplo: "
+                "/pergunta como funciona o webhook?"
+            )
+            return {"ok": False, "stage": "empty"}
+        headers = github_headers()
+        if not headers:
+            notify("GITHUB_TOKEN nao configurado.")
+            return {"ok": False, "stage": "config"}
+        print(f"telegram: pergunta aceita user_id={user_id} repo={repo}", flush=True)
+        try:
+            issue = create_question_issue(repo, question, headers)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:300]
+            print(f"github: HTTP {exc.code} {detail}", flush=True)
+            notify(f"Erro ao enviar a pergunta ao GitHub: HTTP {exc.code}. Verifique o GITHUB_TOKEN.")
+            return {"ok": False, "stage": "github", "status": exc.code}
+        except Exception as exc:  # noqa: BLE001
+            print(f"github: falha {exc}", flush=True)
+            notify("Erro inesperado ao falar com o GitHub.")
+            return {"ok": False, "stage": "github"}
+        notify(
+            f"Pergunta enviada. Issue #{issue['number']}: {issue['html_url']}\n"
+            "A resposta do opencode aparecera aqui assim que ficar pronta.",
+            ctx["message_id"],
+        )
+        return {
+            "ok": True,
+            "command": command,
+            "repo": repo,
+            "issue": issue["html_url"],
+        }
+
     if command in REPOS:
         repo, task = REPOS[command], args
     elif command in CREATE_COMMANDS:
@@ -557,14 +660,7 @@ async def github_webhook(request: Request):
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "")
 
-    message = None
-    if event == "pull_request":
-        pr = payload.get("pull_request") or {}
-        action = payload.get("action")
-        if action == "opened":
-            message = f"PR aberto: {pr.get('title', '')}\n{pr.get('html_url', '')}"
-        elif action == "closed" and pr.get("merged"):
-            message = f"PR mergeado: {pr.get('title', '')}\n{pr.get('html_url', '')}"
+    message = github_event_message(event, payload)
 
     if message and bot_token and chat_id:
         try:
