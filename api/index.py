@@ -417,6 +417,58 @@ def close_issue(repo: str, number: int, headers: dict, comment: str = "") -> dic
     )
 
 
+_HTML_ESCAPES = {"&": "&amp;", "<": "&lt;", ">": "&gt;"}
+_CODE_BLOCK = re.compile(r"```[^\n]*\n?(.*?)```", re.S)
+_INLINE_CODE = re.compile(r"`([^`\n]+)`")
+_HEADER = re.compile(r"^#{1,6}\s*(.+?)\s*$", re.M)
+_BOLD = re.compile(r"(\*\*|__)(.+?)\1", re.S)
+_ITALIC = re.compile(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", re.S)
+_STRIKE = re.compile(r"~~(.+?)~~", re.S)
+_LINK = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_BULLET = re.compile(r"^[\t ]*[-*+]\s+", re.M)
+
+
+def escape_html(text: str) -> str:
+    """Escapa os caracteres que o parse_mode HTML do Telegram interpreta."""
+    text = text or ""
+    for char, entity in _HTML_ESCAPES.items():
+        text = text.replace(char, entity)
+    return text
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Converte Markdown do GitHub na sintaxe HTML aceita pelo Telegram.
+
+    O Telegram nao entende o Markdown do GitHub (## titulos, **negrito**, etc.),
+    por isso a resposta do /pergunta era entregue com os marcadores literais.
+    """
+    text = text or ""
+    tokens: list[str] = []
+
+    def stash(html: str) -> str:
+        tokens.append(html)
+        return f"\x00{len(tokens) - 1}\x00"
+
+    def code_block(match: re.Match) -> str:
+        code = match.group(1).rstrip("\n")
+        return stash(f"<pre>{escape_html(code)}</pre>")
+
+    text = _CODE_BLOCK.sub(code_block, text)
+    text = _INLINE_CODE.sub(lambda m: stash(f"<code>{escape_html(m.group(1))}</code>"), text)
+    text = escape_html(text)
+
+    text = _HEADER.sub(r"<b>\1</b>", text)
+    text = _BOLD.sub(r"<b>\2</b>", text)
+    text = _STRIKE.sub(r"<s>\1</s>", text)
+    text = _ITALIC.sub(r"<i>\1</i>", text)
+    text = _LINK.sub(r'<a href="\2">\1</a>', text)
+    text = _BULLET.sub("• ", text)
+
+    for index, html in enumerate(tokens):
+        text = text.replace(f"\x00{index}\x00", html)
+    return text
+
+
 def split_message(text: str, limit: int = MAX_MESSAGE_LENGTH) -> list[str]:
     text = text or ""
     if len(text) <= limit:
@@ -433,8 +485,12 @@ def split_message(text: str, limit: int = MAX_MESSAGE_LENGTH) -> list[str]:
     return chunks
 
 
-def telegram_payload(chat_id: int, text: str, reply_to: int | None = None) -> dict:
+def telegram_payload(
+    chat_id: int, text: str, reply_to: int | None = None, parse_mode: str | None = None
+) -> dict:
     payload: dict = {"chat_id": chat_id, "text": text}
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
     if "https://" in text or "http://" in text:
         payload["disable_web_page_preview"] = True
     if reply_to:
@@ -442,11 +498,18 @@ def telegram_payload(chat_id: int, text: str, reply_to: int | None = None) -> di
     return payload
 
 
-def send_message(bot_token: str, chat_id: int, text: str, reply_to: int | None = None) -> None:
+def send_message(
+    bot_token: str,
+    chat_id: int,
+    text: str,
+    reply_to: int | None = None,
+    parse_mode: str | None = None,
+) -> None:
     for chunk in split_message(text):
+        body = markdown_to_telegram_html(chunk) if parse_mode == "HTML" else chunk
         _post_json(
             f"{TELEGRAM_API}/bot{bot_token}/sendMessage",
-            telegram_payload(chat_id, chunk, reply_to),
+            telegram_payload(chat_id, body, reply_to, parse_mode),
         )
 
 
@@ -911,7 +974,7 @@ async def github_webhook(request: Request):
             print("github: resposta duplicada ignorada", flush=True)
             return {"ok": True, "duplicate": True}
         try:
-            send_message(bot_token, int(chat_id), message)
+            send_message(bot_token, int(chat_id), message, parse_mode="HTML")
         except Exception as exc:  # noqa: BLE001
             print(f"telegram: falha ao notificar PR: {exc}", flush=True)
 
