@@ -44,6 +44,7 @@ async def telegram_webhook(
 ):
     webhook_secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
     if webhook_secret and x_telegram_bot_api_secret_token != webhook_secret:
+        print("telegram: segredo do webhook invalido", flush=True)
         raise HTTPException(status_code=401, detail="invalid webhook secret")
 
     update = await request.json()
@@ -51,9 +52,10 @@ async def telegram_webhook(
 
     allowed = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "")
     if not allowed or str(user_id) != allowed or not text:
-        # Ignora silenciosamente quem nao esta na allowlist.
+        print(f"telegram: ignorado user_id={user_id} texto={bool(text)}", flush=True)
         return {"ok": True}
 
+    print(f"telegram: tarefa aceita user_id={user_id}", flush=True)
     task = text.removeprefix("/opencode").strip() or text
     github_token = os.environ["GITHUB_TOKEN"]
     headers = {
