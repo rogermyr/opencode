@@ -1,5 +1,10 @@
+import hashlib
+import hmac
 import json
 import os
+import re
+import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -7,6 +12,8 @@ from fastapi import FastAPI, Header, HTTPException, Request
 
 app = FastAPI(title="opencode")
 
+GITHUB_API = "https://api.github.com"
+TELEGRAM_API = "https://api.telegram.org"
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "rogermyr/opencode")
 
 REPOS = {
@@ -16,27 +23,94 @@ REPOS = {
     "licitaradar-worker": "rogermyr/vercel_saas",
 }
 
+HELP_COMMANDS = {"ajuda", "help", "start", "comandos"}
+CREATE_COMMANDS = {"issue", "nova", "new", "criar", "task", "tarefa"}
+REPO_PATTERN = re.compile(r"^[\w.-]+/[\w.-]+$")
+COMMAND_PATTERN = re.compile(r"^[a-z0-9_-]+$")
+
+READ_COMMANDS = {
+    "status": "issues",
+    "st": "issues",
+    "resumo": "issues",
+    "issues": "issues",
+    "listar": "issues",
+    "prs": "pulls",
+    "pr": "pulls",
+    "pulls": "pulls",
+}
+
 HELP_TEXT = (
     "Como usar o bot:\n"
     "- Envie uma tarefa para criar uma issue no repositorio padrao.\n"
     "- Use /opencode <tarefa> para o repositorio opencode.\n"
     "- Use /licitaradar-frontend <tarefa>, /licitaradar-backend <tarefa> "
     "ou /licitaradar-worker <tarefa> para os outros repositorios.\n"
-    "- Envie /ajuda para ver esta mensagem."
+    "- /issue [repo] <tarefa> cria uma issue escolhendo o repositorio.\n"
+    "- /status [repo] mostra issues e PRs abertos.\n"
+    "- /issues [repo] lista as issues abertas.\n"
+    "- /prs [repo] lista os PRs abertos.\n"
+    "- /repos lista os repositorios disponiveis.\n"
+    "- /ping verifica se o bot esta no ar.\n"
+    "- /ajuda ou /help mostra esta mensagem.\n"
+    "Responda uma mensagem para incluir o contexto na tarefa."
 )
+
+MAX_MESSAGE_LENGTH = 4096
+SEEN_UPDATES_MAX = 1000
+SEEN_UPDATES_TTL = 24 * 60 * 60
+RATE_LIMIT = 20
+RATE_WINDOW = 60
+
+_seen_updates: dict[int, float] = {}
+_rate_events: dict[int, list[float]] = {}
+_state_lock = threading.Lock()
+
+
+def split_command(text: str) -> tuple[str, str]:
+    """Separa um comando (/nome@bot) dos argumentos restantes."""
+    stripped = (text or "").strip()
+    if not stripped.startswith("/"):
+        return "", stripped
+    first, _, rest = stripped.partition(" ")
+    command = first[1:].split("@", 1)[0].lower()
+    return command, rest.strip()
 
 
 def is_help_command(text: str) -> bool:
-    return text.strip() == "/ajuda"
+    command, args = split_command(text)
+    return command in HELP_COMMANDS and not args
 
 
 def parse_command(text: str) -> tuple[str, str]:
     """Retorna (repo, tarefa). Sem prefixo conhecido, usa o repo padrao."""
+    command, args = split_command(text)
+    if command in REPOS and args:
+        return REPOS[command], args
+    return GITHUB_REPO, (text or "").strip()
+
+
+def resolve_repo(args: str, default: str | None = None) -> tuple[str, str]:
+    """Resolve o repo a partir de um alias ou de owner/repo no inicio dos args."""
+    default = default or GITHUB_REPO
+    text = (args or "").strip()
+    if not text:
+        return default, ""
     first, _, rest = text.partition(" ")
-    alias = first.removeprefix("/").lower()
-    if alias in REPOS and rest.strip():
-        return REPOS[alias], rest.strip()
-    return GITHUB_REPO, text
+    key = first.lower()
+    if key in REPOS:
+        return REPOS[key], rest.strip()
+    if REPO_PATTERN.match(first):
+        return first, rest.strip()
+    return default, text
+
+
+def format_repo_list() -> str:
+    lines = ["Repositorios disponiveis:"]
+    for alias, repo in REPOS.items():
+        marker = " (padrao)" if repo == GITHUB_REPO else ""
+        lines.append(f"- /{alias}{marker} -> {repo}")
+    lines.append("Sem prefixo, a tarefa vai para o repositorio padrao.")
+    return "\n".join(lines)
 
 
 def _post_json(url: str, payload: dict, headers: dict | None = None) -> dict:
@@ -50,11 +124,196 @@ def _post_json(url: str, payload: dict, headers: dict | None = None) -> dict:
         return json.loads(response.read() or b"{}")
 
 
+def _get_json(url: str, headers: dict | None = None) -> dict | list:
+    request = urllib.request.Request(url, headers=headers or {}, method="GET")
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.loads(response.read() or b"{}")
+
+
 def extract_task(update: dict) -> tuple[int | None, int | None, str]:
     message = update.get("message") or {}
     sender = message.get("from") or {}
     chat = message.get("chat") or {}
     return sender.get("id"), chat.get("id"), (message.get("text") or "").strip()
+
+
+def extract_context(update: dict) -> dict:
+    message = update.get("message") or {}
+    sender = message.get("from") or {}
+    chat = message.get("chat") or {}
+    reply = message.get("reply_to_message") or {}
+    return {
+        "user_id": sender.get("id"),
+        "chat_id": chat.get("id"),
+        "text": (message.get("text") or "").strip(),
+        "message_id": message.get("message_id"),
+        "update_id": update.get("update_id"),
+        "reply_text": (reply.get("text") or "").strip(),
+    }
+
+
+def valid_webhook_secret(provided: str | None, expected: str) -> bool:
+    if not expected:
+        return True
+    return provided is not None and hmac.compare_digest(provided, expected)
+
+
+def claim_update(update_id: int | None, now: float | None = None) -> bool:
+    """Evita processar duas vezes o mesmo update_id (reentrega do Telegram)."""
+    if update_id is None:
+        return True
+    now = now or time.time()
+    with _state_lock:
+        while _seen_updates:
+            oldest_id = next(iter(_seen_updates))
+            expired = now - _seen_updates[oldest_id] > SEEN_UPDATES_TTL
+            if not expired and len(_seen_updates) < SEEN_UPDATES_MAX:
+                break
+            del _seen_updates[oldest_id]
+        if update_id in _seen_updates:
+            return False
+        _seen_updates[update_id] = now
+        return True
+
+
+def rate_limited(user_id: int | None, now: float | None = None) -> bool:
+    if user_id is None:
+        return False
+    now = now or time.time()
+    with _state_lock:
+        events = [t for t in _rate_events.get(user_id, []) if now - t < RATE_WINDOW]
+        events.append(now)
+        _rate_events[user_id] = events
+        return len(events) > RATE_LIMIT
+
+
+def github_headers() -> dict | None:
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if not token:
+        return None
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "opencode-telegram-bot",
+    }
+
+
+def build_issue_payload(task: str) -> dict:
+    """Primeira linha vira titulo; o restante vira corpo da issue."""
+    task = (task or "").strip()
+    first, _, rest = task.partition("\n")
+    title = (first.strip() or task)[:120]
+    body_text = rest.strip() or task
+    return {
+        "title": title,
+        "body": f"Tarefa enviada pelo Telegram:\n\n{body_text}",
+    }
+
+
+def create_issue(repo: str, task: str, headers: dict) -> dict:
+    issue = _post_json(f"{GITHUB_API}/repos/{repo}/issues", build_issue_payload(task), headers)
+    _post_json(
+        f"{GITHUB_API}/repos/{repo}/issues/{issue['number']}/comments",
+        {"body": f"/opencode {task}"},
+        headers,
+    )
+    return issue
+
+
+def split_message(text: str, limit: int = MAX_MESSAGE_LENGTH) -> list[str]:
+    text = text or ""
+    if len(text) <= limit:
+        return [text]
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut <= 0:
+            cut = limit
+        chunks.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    if text:
+        chunks.append(text)
+    return chunks
+
+
+def telegram_payload(chat_id: int, text: str, reply_to: int | None = None) -> dict:
+    payload: dict = {"chat_id": chat_id, "text": text}
+    if "https://" in text or "http://" in text:
+        payload["disable_web_page_preview"] = True
+    if reply_to:
+        payload["reply_to_message_id"] = reply_to
+    return payload
+
+
+def send_message(bot_token: str, chat_id: int, text: str, reply_to: int | None = None) -> None:
+    for chunk in split_message(text):
+        _post_json(
+            f"{TELEGRAM_API}/bot{bot_token}/sendMessage",
+            telegram_payload(chat_id, chunk, reply_to),
+        )
+
+
+def _issue_lines(items: list[dict], limit: int) -> list[str]:
+    return [
+        f"- #{item.get('number')} {item.get('title', '')} ({item.get('html_url', '')})"
+        for item in items[:limit]
+    ]
+
+
+def format_status(repo: str, items: list[dict], limit: int = 5) -> str:
+    prs = [item for item in items if "pull_request" in item]
+    issues = [item for item in items if "pull_request" not in item]
+    lines = [
+        f"Status de {repo}:",
+        f"- Issues abertas: {len(issues)}",
+        f"- PRs abertos: {len(prs)}",
+    ]
+    if prs:
+        lines += ["", "PRs recentes:", *_issue_lines(prs, limit)]
+    if issues:
+        lines += ["", "Issues recentes:", *_issue_lines(issues, limit)]
+    return "\n".join(lines)
+
+
+def format_issues(repo: str, items: list[dict], limit: int = 10) -> str:
+    issues = [item for item in items if "pull_request" not in item]
+    if not issues:
+        return f"Nenhuma issue aberta em {repo}."
+    return "\n".join([f"Issues abertas em {repo}:", *_issue_lines(issues, limit)])
+
+
+def format_pulls(repo: str, items: list[dict], limit: int = 10) -> str:
+    if not items:
+        return f"Nenhum PR aberto em {repo}."
+    return "\n".join([f"PRs abertos em {repo}:", *_issue_lines(items, limit)])
+
+
+def fetch_repo_items(repo: str, kind: str, headers: dict) -> list[dict]:
+    if kind == "pulls":
+        url = f"{GITHUB_API}/repos/{repo}/pulls?state=open&per_page=100"
+    else:
+        url = f"{GITHUB_API}/repos/{repo}/issues?state=open&per_page=100"
+    items = _get_json(url, headers)
+    return items if isinstance(items, list) else []
+
+
+FORMATTERS = {
+    "status": format_status,
+    "st": format_status,
+    "resumo": format_status,
+    "issues": format_issues,
+    "listar": format_issues,
+    "prs": format_pulls,
+    "pr": format_pulls,
+    "pulls": format_pulls,
+}
+
+
+def _github_error_message(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"Erro ao consultar o GitHub: HTTP {exc.code}. Verifique o GITHUB_TOKEN."
+    return "Erro inesperado ao consultar o GitHub."
 
 
 @app.get("/")
@@ -73,12 +332,13 @@ async def telegram_webhook(
     x_telegram_bot_api_secret_token: str | None = Header(default=None),
 ):
     webhook_secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
-    if webhook_secret and x_telegram_bot_api_secret_token != webhook_secret:
+    if not valid_webhook_secret(x_telegram_bot_api_secret_token, webhook_secret):
         print("telegram: segredo do webhook invalido", flush=True)
         raise HTTPException(status_code=401, detail="invalid webhook secret")
 
     update = await request.json()
-    user_id, chat_id, text = extract_task(update)
+    ctx = extract_context(update)
+    user_id, chat_id, text = ctx["user_id"], ctx["chat_id"], ctx["text"]
 
     allowed = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "")
     if not allowed or str(user_id) != allowed or not text:
@@ -87,40 +347,80 @@ async def telegram_webhook(
 
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 
-    def notify(text: str) -> None:
+    def notify(message: str, reply_to: int | None = None) -> None:
         if bot_token and chat_id:
             try:
-                _post_json(
-                    f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                    {"chat_id": chat_id, "text": text},
-                )
+                send_message(bot_token, chat_id, message, reply_to)
             except Exception as exc:  # noqa: BLE001
                 print(f"telegram: falha ao responder: {exc}", flush=True)
 
-    if is_help_command(text):
+    if not claim_update(ctx["update_id"]):
+        print(f"telegram: update duplicado update_id={ctx['update_id']}", flush=True)
+        return {"ok": True, "duplicate": True}
+
+    if rate_limited(user_id):
+        print(f"telegram: limite de mensagens user_id={user_id}", flush=True)
+        notify("Muitas mensagens em pouco tempo. Aguarde um minuto.")
+        return {"ok": False, "stage": "rate_limit"}
+
+    command, args = split_command(text)
+
+    if command in HELP_COMMANDS or is_help_command(text):
         print(f"telegram: ajuda solicitada user_id={user_id}", flush=True)
         notify(HELP_TEXT)
         return {"ok": True, "help": True}
 
-    print(f"telegram: tarefa aceita user_id={user_id}", flush=True)
-    repo, task = parse_command(text.removeprefix("/opencode").strip() or text)
-    github_token = os.environ["GITHUB_TOKEN"]
-    headers = {
-        "Authorization": f"Bearer {github_token}",
-        "Accept": "application/vnd.github+json",
-    }
+    if command == "ping":
+        notify("pong")
+        return {"ok": True, "pong": True}
 
+    if command in {"repos", "repo", "repositorios"}:
+        notify(format_repo_list())
+        return {"ok": True, "repos": True}
+
+    if command in READ_COMMANDS:
+        headers = github_headers()
+        if not headers:
+            notify("GITHUB_TOKEN nao configurado.")
+            return {"ok": False, "stage": "config"}
+        repo, _ = resolve_repo(args)
+        kind = READ_COMMANDS[command]
+        try:
+            items = fetch_repo_items(repo, kind, headers)
+        except Exception as exc:  # noqa: BLE001
+            print(f"github: falha {exc}", flush=True)
+            notify(_github_error_message(exc))
+            return {"ok": False, "stage": "github"}
+        notify(FORMATTERS[command](repo, items), ctx["message_id"])
+        return {"ok": True, "command": command, "repo": repo}
+
+    if command in REPOS:
+        repo, task = REPOS[command], args
+    elif command in CREATE_COMMANDS:
+        repo, task = resolve_repo(args)
+    elif not command:
+        repo, task = GITHUB_REPO, text
+    elif COMMAND_PATTERN.match(command):
+        notify(f"Comando desconhecido: /{command}\n\n{HELP_TEXT}")
+        return {"ok": True, "unknown": command}
+    else:
+        repo, task = GITHUB_REPO, text
+
+    if ctx["reply_text"]:
+        task = f"{task}\n\nContexto (mensagem respondida):\n{ctx['reply_text']}"
+
+    if not task.strip():
+        notify("Envie uma tarefa junto com o comando, por exemplo: /opencode corrigir o README.")
+        return {"ok": False, "stage": "empty"}
+
+    headers = github_headers()
+    if not headers:
+        notify("GITHUB_TOKEN nao configurado.")
+        return {"ok": False, "stage": "config"}
+
+    print(f"telegram: tarefa aceita user_id={user_id} repo={repo}", flush=True)
     try:
-        issue = _post_json(
-            f"https://api.github.com/repos/{repo}/issues",
-            {"title": task[:120], "body": f"Tarefa enviada pelo Telegram:\n\n{task}"},
-            headers,
-        )
-        _post_json(
-            f"https://api.github.com/repos/{repo}/issues/{issue['number']}/comments",
-            {"body": f"/opencode {task}"},
-            headers,
-        )
+        issue = create_issue(repo, task, headers)
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")[:300]
         print(f"github: HTTP {exc.code} {detail}", flush=True)
@@ -131,15 +431,15 @@ async def telegram_webhook(
         notify("Erro inesperado ao falar com o GitHub.")
         return {"ok": False, "stage": "github"}
 
-    notify(f"Tarefa recebida. Issue: {issue['html_url']}")
+    notify(
+        f"Tarefa recebida. Issue #{issue['number']}: {issue['html_url']}",
+        ctx["message_id"],
+    )
     return {"ok": True, "issue": issue["html_url"]}
 
 
 @app.post("/api/github")
 async def github_webhook(request: Request):
-    import hashlib
-    import hmac
-
     body = await request.body()
     secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
     signature = request.headers.get("x-hub-signature-256", "")
@@ -149,16 +449,22 @@ async def github_webhook(request: Request):
 
     event = request.headers.get("x-github-event", "")
     payload = json.loads(body or b"{}")
-    if event == "pull_request" and payload.get("action") == "opened":
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    chat_id = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "")
+
+    message = None
+    if event == "pull_request":
         pr = payload.get("pull_request") or {}
-        bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-        chat_id = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "")
-        if bot_token and chat_id:
-            _post_json(
-                f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                {
-                    "chat_id": chat_id,
-                    "text": f"PR aberto: {pr.get('title', '')}\n{pr.get('html_url', '')}",
-                },
-            )
+        action = payload.get("action")
+        if action == "opened":
+            message = f"PR aberto: {pr.get('title', '')}\n{pr.get('html_url', '')}"
+        elif action == "closed" and pr.get("merged"):
+            message = f"PR mergeado: {pr.get('title', '')}\n{pr.get('html_url', '')}"
+
+    if message and bot_token and chat_id:
+        try:
+            send_message(bot_token, int(chat_id), message)
+        except Exception as exc:  # noqa: BLE001
+            print(f"telegram: falha ao notificar PR: {exc}", flush=True)
+
     return {"ok": True}

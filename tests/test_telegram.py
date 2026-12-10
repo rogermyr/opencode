@@ -1,51 +1,342 @@
 import asyncio
+import os
 import sys
+import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+try:
+    import fastapi  # noqa: F401
+except ModuleNotFoundError:  # permite rodar os testes sem as dependencias instaladas
+    import types
+
+    stub = types.ModuleType("fastapi")
+
+    class HTTPException(Exception):
+        def __init__(self, status_code: int = 500, detail=None):
+            self.status_code = status_code
+            self.detail = detail
+
+    class FastAPI:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, *args, **kwargs):
+            return lambda fn: fn
+
+        def post(self, *args, **kwargs):
+            return lambda fn: fn
+
+    def Header(default=None, **kwargs):
+        return default
+
+    class Request:
+        pass
+
+    stub.FastAPI = FastAPI
+    stub.Header = Header
+    stub.HTTPException = HTTPException
+    stub.Request = Request
+    sys.modules["fastapi"] = stub
+
 import api.index as index
-from api.index import HELP_TEXT, extract_task, is_help_command
+from api.index import (
+    HELP_TEXT,
+    build_issue_payload,
+    claim_update,
+    extract_context,
+    extract_task,
+    format_issues,
+    format_pulls,
+    format_repo_list,
+    format_status,
+    is_help_command,
+    parse_command,
+    rate_limited,
+    resolve_repo,
+    split_command,
+    split_message,
+    telegram_payload,
+)
 
 
-def test_extract_task():
-    update = {"message": {"from": {"id": 42}, "chat": {"id": 7}, "text": "  corrigir o README  "}}
-    assert extract_task(update) == (42, 7, "corrigir o README")
+class FakeRequest:
+    def __init__(self, update):
+        self._update = update
+
+    async def json(self):
+        return self._update
 
 
-def test_extract_task_empty():
-    assert extract_task({}) == (None, None, "")
+def build_update(text, update_id=None, message_id=None, reply_text=None):
+    message = {"from": {"id": 42}, "chat": {"id": 7}, "text": text}
+    if message_id is not None:
+        message["message_id"] = message_id
+    if reply_text is not None:
+        message["reply_to_message"] = {"text": reply_text}
+    update = {"message": message}
+    if update_id is not None:
+        update["update_id"] = update_id
+    return update
 
 
-def test_is_help_command():
-    assert is_help_command("/ajuda")
-    assert is_help_command("  /ajuda  ")
-    assert not is_help_command("/ajuda agora")
-    assert not is_help_command("/opencode /ajuda")
+def run_webhook(update, headers=None):
+    request = FakeRequest(update)
+    return asyncio.run(index.telegram_webhook(request, headers))
 
 
-def test_help_command_replies_without_creating_issue(monkeypatch):
-    calls = []
+class PureFunctionTests(unittest.TestCase):
+    def test_extract_task(self):
+        update = build_update("  corrigir o README  ")
+        self.assertEqual(extract_task(update), (42, 7, "corrigir o README"))
 
-    def fake_post_json(url, payload, headers=None):
-        calls.append((url, payload, headers))
-        return {}
+    def test_extract_task_empty(self):
+        self.assertEqual(extract_task({}), (None, None, ""))
 
-    class FakeRequest:
-        async def json(self):
-            return {"message": {"from": {"id": 42}, "chat": {"id": 7}, "text": "/ajuda"}}
+    def test_extract_context_keeps_reply_and_ids(self):
+        update = build_update("criar teste", update_id=10, message_id=20, reply_text="erro no login")
+        ctx = extract_context(update)
+        self.assertEqual(ctx["user_id"], 42)
+        self.assertEqual(ctx["chat_id"], 7)
+        self.assertEqual(ctx["text"], "criar teste")
+        self.assertEqual(ctx["update_id"], 10)
+        self.assertEqual(ctx["message_id"], 20)
+        self.assertEqual(ctx["reply_text"], "erro no login")
 
-    monkeypatch.setattr(index, "_post_json", fake_post_json)
-    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_ID", "42")
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "token")
-    monkeypatch.delenv("TELEGRAM_WEBHOOK_SECRET", raising=False)
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    def test_split_command(self):
+        self.assertEqual(split_command("/opencode corrigir"), ("opencode", "corrigir"))
+        self.assertEqual(split_command("/Opencode@MeuBot corrigir"), ("opencode", "corrigir"))
+        self.assertEqual(split_command("corrigir"), ("", "corrigir"))
 
-    result = asyncio.run(index.telegram_webhook(FakeRequest()))
+    def test_is_help_command(self):
+        self.assertTrue(is_help_command("/ajuda"))
+        self.assertTrue(is_help_command("  /ajuda  "))
+        self.assertTrue(is_help_command("/help"))
+        self.assertFalse(is_help_command("/ajuda agora"))
+        self.assertFalse(is_help_command("/opencode /ajuda"))
 
-    assert result == {"ok": True, "help": True}
-    assert len(calls) == 1
-    url, payload, _ = calls[0]
-    assert "sendMessage" in url
-    assert payload == {"chat_id": 7, "text": HELP_TEXT}
-    assert all("github.com" not in url for url, _, _ in calls)
+    def test_parse_command(self):
+        self.assertEqual(parse_command("/opencode corrigir"), (index.REPOS["opencode"], "corrigir"))
+        self.assertEqual(parse_command("/licitaradar-frontend corrigir"), (index.REPOS["licitaradar-frontend"], "corrigir"))
+        self.assertEqual(parse_command("tarefa solta"), (index.GITHUB_REPO, "tarefa solta"))
 
+    def test_resolve_repo(self):
+        self.assertEqual(resolve_repo("licitaradar-backend corrigir"), (index.REPOS["licitaradar-backend"], "corrigir"))
+        self.assertEqual(resolve_repo("outro/repo corrigir"), ("outro/repo", "corrigir"))
+        self.assertEqual(resolve_repo("corrigir algo"), (index.GITHUB_REPO, "corrigir algo"))
+        self.assertEqual(resolve_repo(""), (index.GITHUB_REPO, ""))
+
+    def test_build_issue_payload_uses_first_line_as_title(self):
+        payload = build_issue_payload("Corrigir login\nPassos para reproduzir\n- abrir app")
+        self.assertEqual(payload["title"], "Corrigir login")
+        self.assertIn("Passos para reproduzir", payload["body"])
+
+    def test_build_issue_payload_single_line(self):
+        payload = build_issue_payload("Corrigir README")
+        self.assertEqual(payload["title"], "Corrigir README")
+        self.assertIn("Corrigir README", payload["body"])
+
+    def test_split_message_respects_limit(self):
+        chunks = split_message("a" * 5000, limit=4096)
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(all(len(chunk) <= 4096 for chunk in chunks))
+        self.assertEqual("".join(chunks), "a" * 5000)
+
+    def test_telegram_payload(self):
+        self.assertEqual(telegram_payload(7, "oi"), {"chat_id": 7, "text": "oi"})
+        with_url = telegram_payload(7, "veja https://example.com")
+        self.assertTrue(with_url["disable_web_page_preview"])
+        with_reply = telegram_payload(7, "oi", reply_to=99)
+        self.assertEqual(with_reply["reply_to_message_id"], 99)
+
+    def test_format_repo_list(self):
+        text = format_repo_list()
+        self.assertIn("/opencode", text)
+        self.assertIn("padrao", text)
+
+    def test_format_status_and_lists(self):
+        items = [
+            {"number": 1, "title": "Issue", "html_url": "https://x/1"},
+            {"number": 2, "title": "PR", "html_url": "https://x/2", "pull_request": {}},
+        ]
+        status = format_status("r/r", items)
+        self.assertIn("Issues abertas: 1", status)
+        self.assertIn("PRs abertos: 1", status)
+        self.assertIn("#2 PR", status)
+        self.assertIn("#1 Issue", format_issues("r/r", items))
+        self.assertIn("#2 PR", format_pulls("r/r", items[1:]))
+        self.assertEqual(format_issues("r/r", []), "Nenhuma issue aberta em r/r.")
+
+    def test_claim_update_deduplicates(self):
+        index._seen_updates.clear()
+        self.assertTrue(claim_update(100, now=1000))
+        self.assertFalse(claim_update(100, now=1001))
+        self.assertTrue(claim_update(101, now=1002))
+        self.assertTrue(claim_update(None, now=1003))
+
+    def test_rate_limited(self):
+        index._rate_events.clear()
+        results = [rate_limited(42, now=1000) for _ in range(index.RATE_LIMIT + 1)]
+        self.assertFalse(any(results[:-1]))
+        self.assertTrue(results[-1])
+        self.assertFalse(rate_limited(None, now=1000))
+
+
+class WebhookTests(unittest.TestCase):
+    def setUp(self):
+        index._seen_updates.clear()
+        index._rate_events.clear()
+
+    def test_help_command_replies_without_creating_issue(self):
+        calls = []
+
+        def fake_post_json(url, payload, headers=None):
+            calls.append((url, payload, headers))
+            return {}
+
+        env = {"TELEGRAM_ALLOWED_USER_ID": "42", "TELEGRAM_BOT_TOKEN": "token"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
+            result = run_webhook(build_update("/ajuda"))
+
+        self.assertEqual(result, {"ok": True, "help": True})
+        self.assertEqual(len(calls), 1)
+        url, payload, _ = calls[0]
+        self.assertIn("sendMessage", url)
+        self.assertEqual(payload, {"chat_id": 7, "text": HELP_TEXT})
+        self.assertTrue(all("github.com" not in url for url, _, _ in calls))
+
+    def test_unauthorized_user_is_ignored(self):
+        calls = []
+        env = {"TELEGRAM_ALLOWED_USER_ID": "99", "TELEGRAM_BOT_TOKEN": "token"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda *a, **k: calls.append(a) or {}
+        ):
+            result = run_webhook(build_update("/opencode corrigir"))
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(calls, [])
+
+    def test_invalid_webhook_secret_rejected(self):
+        env = {"TELEGRAM_ALLOWED_USER_ID": "42", "TELEGRAM_WEBHOOK_SECRET": "segredo"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(index.HTTPException) as ctx:
+                run_webhook(build_update("/ajuda"), headers="errado")
+        self.assertEqual(ctx.exception.status_code, 401)
+
+    def test_plain_task_creates_issue_and_comment(self):
+        calls = []
+
+        def fake_post_json(url, payload, headers=None):
+            calls.append((url, payload, headers))
+            if url.endswith("/issues"):
+                return {"number": 5, "html_url": "https://github.com/r/r/issues/5"}
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
+            result = run_webhook(build_update("Corrigir login\nDetalhes do bug", message_id=10))
+
+        self.assertEqual(result, {"ok": True, "issue": "https://github.com/r/r/issues/5"})
+        issue_calls = [c for c in calls if c[0].endswith("/issues")]
+        comment_calls = [c for c in calls if c[0].endswith("/comments")]
+        send_calls = [c for c in calls if "sendMessage" in c[0]]
+        self.assertEqual(len(issue_calls), 1)
+        self.assertEqual(issue_calls[0][1]["title"], "Corrigir login")
+        self.assertIn("Detalhes do bug", issue_calls[0][1]["body"])
+        self.assertEqual(len(comment_calls), 1)
+        self.assertTrue(comment_calls[0][1]["body"].startswith("/opencode "))
+        self.assertEqual(len(send_calls), 1)
+        self.assertEqual(send_calls[0][1]["reply_to_message_id"], 10)
+
+    def test_reply_context_is_added_to_task(self):
+        calls = []
+
+        def fake_post_json(url, payload, headers=None):
+            calls.append((url, payload, headers))
+            if url.endswith("/issues"):
+                return {"number": 6, "html_url": "https://github.com/r/r/issues/6"}
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
+            run_webhook(build_update("investigar", reply_text="erro no login"))
+
+        issue_call = [c for c in calls if c[0].endswith("/issues")][0]
+        self.assertIn("erro no login", issue_call[1]["body"])
+
+    def test_status_command_reads_github(self):
+        posted = []
+        items = [
+            {"number": 1, "title": "Issue", "html_url": "https://x/1"},
+            {"number": 2, "title": "PR", "html_url": "https://x/2", "pull_request": {}},
+        ]
+
+        def fake_post_json(url, payload, headers=None):
+            posted.append((url, payload))
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: items
+        ), mock.patch.object(index, "_post_json", fake_post_json):
+            result = run_webhook(build_update("/status licitaradar-frontend"))
+
+        self.assertEqual(result, {"ok": True, "command": "status", "repo": index.REPOS["licitaradar-frontend"]})
+        self.assertEqual(len(posted), 1)
+        self.assertIn("Status de", posted[0][1]["text"])
+
+    def test_unknown_command_does_not_create_issue(self):
+        posted = []
+        env = {"TELEGRAM_ALLOWED_USER_ID": "42", "TELEGRAM_BOT_TOKEN": "token", "GITHUB_TOKEN": "gh"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: posted.append(url) or {}
+        ):
+            result = run_webhook(build_update("/desconhecido algo"))
+        self.assertEqual(result, {"ok": True, "unknown": "desconhecido"})
+        self.assertTrue(all("github.com" not in url for url in posted))
+
+    def test_duplicate_update_is_ignored(self):
+        posted = []
+
+        def fake_post_json(url, payload, headers=None):
+            posted.append(url)
+            if url.endswith("/issues"):
+                return {"number": 7, "html_url": "https://github.com/r/r/issues/7"}
+            return {}
+
+        env = {"TELEGRAM_ALLOWED_USER_ID": "42", "TELEGRAM_BOT_TOKEN": "token", "GITHUB_TOKEN": "gh"}
+        update = build_update("Corrigir algo", update_id=555)
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
+            first = run_webhook(update)
+            second = run_webhook(update)
+
+        self.assertEqual(first["ok"], True)
+        self.assertEqual(second, {"ok": True, "duplicate": True})
+        self.assertEqual(len([u for u in posted if u.endswith("/issues")]), 1)
+
+    def test_missing_github_token_is_reported(self):
+        posted = []
+        env = {"TELEGRAM_ALLOWED_USER_ID": "42", "TELEGRAM_BOT_TOKEN": "token"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: posted.append(payload) or {}
+        ):
+            result = run_webhook(build_update("corrigir algo"))
+        self.assertEqual(result, {"ok": False, "stage": "config"})
+        self.assertIn("GITHUB_TOKEN", posted[0]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()
