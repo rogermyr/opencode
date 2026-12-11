@@ -25,7 +25,7 @@ Telegram -> rota de API na Vercel (`/api/telegram`) -> comentário `/opencode <t
 
 - Mensagem livre: pergunta qual repositório usar e cria a issue no escolhido (primeira linha vira título, o resto vira corpo).
 - Seleção de repositório: quando o repositório não é informado, o bot lista os repositórios disponíveis numerados, espera a resposta numérica e nunca adivinha.
-- `/opencode <tarefa>` e `/licitaradar-* <tarefa>`: escolhem o repositório pelo alias.
+- `/opencode <tarefa>` e `/licitaradar <tarefa>`: escolhem o repositório pelo alias.
 - `/pergunta [repo] <pergunta>`: o opencode responde sobre o repositório sem abrir PR; a resposta volta pelo Telegram.
 - `/issue [repo] <tarefa>`: cria a issue escolhendo o repositório por alias ou `owner/repo`.
 - `/fechar [repo] <numero> [comentario]`: encerra uma issue, com comentário opcional.

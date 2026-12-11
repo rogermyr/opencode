@@ -142,11 +142,11 @@ class PureFunctionTests(unittest.TestCase):
 
     def test_parse_command(self):
         self.assertEqual(parse_command("/opencode corrigir"), (index.REPOS["opencode"], "corrigir"))
-        self.assertEqual(parse_command("/licitaradar-frontend corrigir"), (index.REPOS["licitaradar-frontend"], "corrigir"))
+        self.assertEqual(parse_command("/licitaradar corrigir"), (index.REPOS["licitaradar"], "corrigir"))
         self.assertEqual(parse_command("tarefa solta"), (index.GITHUB_REPO, "tarefa solta"))
 
     def test_resolve_repo(self):
-        self.assertEqual(resolve_repo("licitaradar-backend corrigir"), (index.REPOS["licitaradar-backend"], "corrigir"))
+        self.assertEqual(resolve_repo("licitaradar corrigir"), (index.REPOS["licitaradar"], "corrigir"))
         self.assertEqual(resolve_repo("outro/repo corrigir"), ("outro/repo", "corrigir"))
         self.assertEqual(resolve_repo("corrigir algo"), (index.GITHUB_REPO, "corrigir algo"))
         self.assertEqual(resolve_repo(""), (index.GITHUB_REPO, ""))
@@ -156,8 +156,8 @@ class PureFunctionTests(unittest.TestCase):
         self.assertEqual((repo, number, comment), (index.GITHUB_REPO, 123, ""))
         self.assertEqual(parse_issue_ref("#45 corrigido"), (index.GITHUB_REPO, 45, "corrigido"))
         self.assertEqual(
-            parse_issue_ref("licitaradar-backend #7 duplicada"),
-            (index.REPOS["licitaradar-backend"], 7, "duplicada"),
+            parse_issue_ref("licitaradar #7 duplicada"),
+            (index.REPOS["licitaradar"], 7, "duplicada"),
         )
         self.assertEqual(
             parse_issue_ref("outro/repo 9"),
@@ -686,9 +686,9 @@ class WebhookTests(unittest.TestCase):
             self.assertEqual(first, {"ok": True, "stage": "choose_repo"})
             self.assertFalse(any(c[0].endswith("/issues") for c in calls))
 
-            second = run_webhook(build_update("3", update_id=2))
+            second = run_webhook(build_update("2", update_id=2))
 
-        chosen = list(index.REPOS.values())[2]
+        chosen = list(index.REPOS.values())[1]
         self.assertEqual(
             second,
             {"ok": True, "command": "pergunta", "repo": chosen, "issue": "https://github.com/r/r/issues/9"},
@@ -794,9 +794,9 @@ class WebhookTests(unittest.TestCase):
             "GITHUB_TOKEN": "gh",
         }
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
-            result = run_webhook(build_update("/pergunta licitaradar-frontend como funciona?", message_id=55))
+            result = run_webhook(build_update("/pergunta licitaradar como funciona?", message_id=55))
 
-        repo = index.REPOS["licitaradar-frontend"]
+        repo = index.REPOS["licitaradar"]
         self.assertEqual(
             result,
             {"ok": True, "command": "pergunta", "repo": repo, "issue": "https://github.com/r/r/issues/9"},
@@ -842,9 +842,9 @@ class WebhookTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
             index, "_get_json", lambda url, headers=None: items
         ), mock.patch.object(index, "_post_json", fake_post_json):
-            result = run_webhook(build_update("/status licitaradar-frontend"))
+            result = run_webhook(build_update("/status licitaradar"))
 
-        self.assertEqual(result, {"ok": True, "command": "status", "repo": index.REPOS["licitaradar-frontend"]})
+        self.assertEqual(result, {"ok": True, "command": "status", "repo": index.REPOS["licitaradar"]})
         self.assertEqual(len(posted), 1)
         self.assertIn("Status de", posted[0][1]["text"])
 
@@ -868,9 +868,9 @@ class WebhookTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
             index, "_post_json", fake_post_json
         ), mock.patch.object(index, "_patch_json", fake_patch_json):
-            result = run_webhook(build_update("/fechar licitaradar-frontend #12 resolvida", message_id=30))
+            result = run_webhook(build_update("/fechar licitaradar #12 resolvida", message_id=30))
 
-        repo = index.REPOS["licitaradar-frontend"]
+        repo = index.REPOS["licitaradar"]
         self.assertEqual(
             result,
             {"ok": True, "command": "fechar", "repo": repo, "issue": "https://github.com/r/r/issues/12"},
