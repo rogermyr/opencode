@@ -315,6 +315,61 @@ class PureFunctionTests(unittest.TestCase):
         }
         self.assertEqual(github_event_message("pull_request", merged), "PR mergeado: PR\nhttps://x/1")
 
+    def test_github_event_message_for_pr_opened_includes_body_summary(self):
+        opened = {
+            "action": "opened",
+            "pull_request": {
+                "title": "PR",
+                "html_url": "https://x/1",
+                "body": "Implementei o login e os testes.",
+            },
+        }
+        message = github_event_message("pull_request", opened)
+        self.assertIn("PR aberto: PR", message)
+        self.assertIn("https://x/1", message)
+        self.assertIn("Implementei o login e os testes.", message)
+
+    def test_github_event_message_for_pr_summary_comment(self):
+        payload = {
+            "action": "created",
+            "issue": {
+                "title": "Corrigir login",
+                "html_url": "https://x/2",
+                "pull_request": {},
+            },
+            "comment": {"body": "Implementei o login e adicionei testes."},
+        }
+        message = github_event_message("issue_comment", payload)
+        self.assertIn("Resumo do PR", message)
+        self.assertIn("Corrigir login", message)
+        self.assertIn("Implementei o login e adicionei testes.", message)
+        self.assertIn("https://x/2", message)
+
+    def test_github_event_message_for_edited_pr_summary_comment(self):
+        payload = {
+            "action": "edited",
+            "issue": {
+                "title": "Corrigir login",
+                "html_url": "https://x/2",
+                "pull_request": {},
+            },
+            "comment": {"body": "Resumo final da implementacao."},
+        }
+        self.assertEqual(
+            github_event_message("issue_comment", payload),
+            'Resumo do PR "Corrigir login":\n\nResumo final da implementacao.\n\nhttps://x/2',
+        )
+
+    def test_github_event_message_ignores_pr_placeholder_and_commands(self):
+        base = {
+            "action": "created",
+            "issue": {"title": "Corrigir login", "html_url": "https://x/2", "pull_request": {}},
+        }
+        placeholder = {**base, "comment": {"body": "Working..."}}
+        self.assertIsNone(github_event_message("issue_comment", placeholder))
+        command = {**base, "comment": {"body": "/opencode continuar"}}
+        self.assertIsNone(github_event_message("issue_comment", command))
+
     def test_github_event_message_for_failed_workflow_run(self):
         payload = {
             "action": "completed",
@@ -916,6 +971,34 @@ class GithubWebhookTests(unittest.TestCase):
         self.assertEqual(first, {"ok": True})
         self.assertEqual(second, {"ok": True, "duplicate": True})
         self.assertEqual(len(sent), 1)
+
+    def test_pr_summary_comment_notifies_telegram(self):
+        payload = {
+            "action": "created",
+            "issue": {
+                "title": "Corrigir login",
+                "html_url": "https://github.com/r/r/pull/3",
+                "pull_request": {},
+            },
+            "comment": {"id": 11, "body": "Implementei o login e os testes."},
+        }
+        raw, headers, secret = self._delivery(payload)
+        sent = []
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: sent.append(payload) or {}
+        ):
+            result = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Resumo do PR", sent[0]["text"])
+        self.assertIn("Implementei o login e os testes.", sent[0]["text"])
+        self.assertIn("pull/3", sent[0]["text"])
 
     def test_failed_opencode_workflow_notifies_telegram(self):
         payload = {

@@ -682,13 +682,32 @@ def should_forward_answer(comment: dict, now: float | None = None) -> bool:
         return True
 
 
+def format_pr_opened(pr: dict) -> str:
+    """Mensagem de PR aberto, incluindo o resumo quando vier no corpo do PR."""
+    lines = [f"PR aberto: {pr.get('title', '')}", str(pr.get("html_url", ""))]
+    summary = (pr.get("body") or "").strip()
+    if summary:
+        lines += ["", "Resumo do que foi feito:", summary]
+    return "\n".join(lines)
+
+
+def format_pr_summary(issue: dict, body: str) -> str:
+    """Mensagem com o resumo que o opencode comentou no PR."""
+    title = issue.get("title", "")
+    url = issue.get("html_url", "")
+    message = f'Resumo do PR "{title}":\n\n{body}'
+    if url:
+        message += f"\n\n{url}"
+    return message
+
+
 def github_event_message(event: str, payload: dict) -> str | None:
     """Monta a mensagem para o Telegram a partir de um evento do GitHub."""
     if event == "pull_request":
         pr = payload.get("pull_request") or {}
         action = payload.get("action")
         if action == "opened":
-            return f"PR aberto: {pr.get('title', '')}\n{pr.get('html_url', '')}"
+            return format_pr_opened(pr)
         if action == "closed" and pr.get("merged"):
             return f"PR mergeado: {pr.get('title', '')}\n{pr.get('html_url', '')}"
         return None
@@ -699,15 +718,18 @@ def github_event_message(event: str, payload: dict) -> str | None:
         if payload.get("action") not in {"created", "edited"}:
             return None
         issue = payload.get("issue") or {}
-        if not is_question_issue(issue):
-            return None
         body = ((payload.get("comment") or {}).get("body") or "").strip()
         if not body or body.startswith("/opencode") or body.startswith("/oc"):
             return None
         if is_working_placeholder(body):
             return None
-        title = issue.get("title", "")
-        return f"Resposta do opencode para \"{title}\":\n\n{body}"
+        if is_question_issue(issue):
+            title = issue.get("title", "")
+            return f"Resposta do opencode para \"{title}\":\n\n{body}"
+        # O resumo da implementacao e publicado como comentario no PR aberto.
+        if "pull_request" in issue:
+            return format_pr_summary(issue, body)
+        return None
 
     if event == "workflow_run":
         # Avisa o usuario quando o fluxo do opencode falha, em vez de deixar
