@@ -578,11 +578,58 @@ def _github_error_message(exc: Exception) -> str:
 _MARKDOWN_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _WORKING_TEXT = {"working", "working on it", "processando", "em andamento"}
 FAILED_RUN_CONCLUSIONS = {"failure", "timed_out", "action_required"}
+_VC_MARKER = re.compile(r"\[vc\]:\s*#\S+")
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_HTML_BREAK = re.compile(r"<br\s*/?>", re.I)
+_HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
+_EXTRA_BLANK_LINES = re.compile(r"\n{3,}")
+
+# Bots de deploy/CI comentam no PR e nao devem ser confundidos com o resumo
+# do opencode. O comentario do Vercel, por exemplo, traz um marcador oculto
+# ([vc]: #...) e HTML cru, que apareciam como caracteres estranhos.
+NOISE_BOT_LOGINS = {
+    "vercel",
+    "vercel[bot]",
+    "dependabot",
+    "dependabot[bot]",
+    "renovate",
+    "renovate[bot]",
+}
+OPENCODE_BOT_LOGINS = {"opencode-agent[bot]", "opencode[bot]", "github-actions[bot]"}
 
 
 def strip_markdown_links(text: str) -> str:
     """Troca [texto](url) por texto, para comparar o conteudo real da mensagem."""
     return _MARKDOWN_LINK.sub(r"\1", text or "").strip()
+
+
+def comment_author_login(comment: dict) -> str:
+    """Login de quem publicou o comentario, em minusculas."""
+    user = comment.get("user") or {}
+    return str(user.get("login") or "").strip().lower()
+
+
+def is_noise_comment(comment: dict) -> bool:
+    """Detecta comentarios automaticos (deploy, CI) que nao sao o resumo."""
+    body = str(comment.get("body") or "")
+    if _VC_MARKER.search(body) or "vercel.com/api/www/avatar" in body:
+        return True
+    login = comment_author_login(comment)
+    if login in NOISE_BOT_LOGINS:
+        return True
+    is_bot = str((comment.get("user") or {}).get("type") or "").strip().lower() == "bot"
+    return is_bot and login not in OPENCODE_BOT_LOGINS
+
+
+def clean_summary_body(body: str) -> str:
+    """Remove metadados e HTML que o Telegram nao renderiza bem."""
+    text = body or ""
+    text = _VC_MARKER.sub("", text)
+    text = _HTML_COMMENT.sub("", text)
+    text = _HTML_BREAK.sub("\n", text)
+    text = _HTML_TAG.sub("", text)
+    text = _EXTRA_BLANK_LINES.sub("\n\n", text)
+    return text.strip()
 
 
 def is_working_placeholder(body: str) -> bool:
@@ -685,7 +732,7 @@ def should_forward_answer(comment: dict, now: float | None = None) -> bool:
 def format_pr_opened(pr: dict) -> str:
     """Mensagem de PR aberto, incluindo o resumo quando vier no corpo do PR."""
     lines = [f"PR aberto: {pr.get('title', '')}", str(pr.get("html_url", ""))]
-    summary = (pr.get("body") or "").strip()
+    summary = clean_summary_body(pr.get("body") or "")
     if summary:
         lines += ["", "Resumo do que foi feito:", summary]
     return "\n".join(lines)
@@ -695,7 +742,7 @@ def format_pr_summary(issue: dict, body: str) -> str:
     """Mensagem com o resumo que o opencode comentou no PR."""
     title = issue.get("title", "")
     url = issue.get("html_url", "")
-    message = f'Resumo do PR "{title}":\n\n{body}'
+    message = f'Resumo do PR "{title}":\n\n{clean_summary_body(body)}'
     if url:
         message += f"\n\n{url}"
     return message
@@ -718,7 +765,8 @@ def github_event_message(event: str, payload: dict) -> str | None:
         if payload.get("action") not in {"created", "edited"}:
             return None
         issue = payload.get("issue") or {}
-        body = ((payload.get("comment") or {}).get("body") or "").strip()
+        comment = payload.get("comment") or {}
+        body = (comment.get("body") or "").strip()
         if not body or body.startswith("/opencode") or body.startswith("/oc"):
             return None
         if is_working_placeholder(body):
@@ -727,7 +775,10 @@ def github_event_message(event: str, payload: dict) -> str | None:
             title = issue.get("title", "")
             return f"Resposta do opencode para \"{title}\":\n\n{body}"
         # O resumo da implementacao e publicado como comentario no PR aberto.
+        # Comentarios de bots de deploy/CI (ex.: Vercel) nao sao esse resumo.
         if "pull_request" in issue:
+            if is_noise_comment(comment):
+                return None
             return format_pr_summary(issue, body)
         return None
 

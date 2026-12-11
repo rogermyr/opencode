@@ -370,6 +370,62 @@ class PureFunctionTests(unittest.TestCase):
         command = {**base, "comment": {"body": "/opencode continuar"}}
         self.assertIsNone(github_event_message("issue_comment", command))
 
+    def test_github_event_message_ignores_vercel_deploy_comment(self):
+        payload = {
+            "action": "created",
+            "issue": {
+                "title": "Unified palette; tests, build, lint pass.",
+                "html_url": "https://github.com/r/r/pull/31",
+                "pull_request": {},
+            },
+            "comment": {
+                "id": 12,
+                "user": {"login": "vercel[bot]", "type": "Bot"},
+                "body": (
+                    "[vc]: #Dz7PHboKbVd8Hg+MLVtboUDHbgViijLSjRWeBT1T0RU=:eyJpc01vbm9yZXBvIjp0\n"
+                    "The latest updates on your projects.\n"
+                    '<a href="https://vercel.com/r/r"><sup><img src="https://x/a.png" /></sup></a>'
+                ),
+            },
+        }
+        self.assertIsNone(github_event_message("issue_comment", payload))
+
+    def test_github_event_message_filters_vercel_marker_even_without_author(self):
+        payload = {
+            "action": "created",
+            "issue": {"title": "PR", "html_url": "https://x/2", "pull_request": {}},
+            "comment": {"body": "[vc]: #abc123\nDeploy concluido."},
+        }
+        self.assertIsNone(github_event_message("issue_comment", payload))
+
+    def test_github_event_message_keeps_opencode_agent_summary(self):
+        payload = {
+            "action": "created",
+            "issue": {"title": "Corrigir login", "html_url": "https://x/2", "pull_request": {}},
+            "comment": {
+                "id": 13,
+                "user": {"login": "opencode-agent[bot]", "type": "Bot"},
+                "body": "Implementei o login e adicionei testes.",
+            },
+        }
+        message = github_event_message("issue_comment", payload)
+        self.assertIn("Implementei o login e adicionei testes.", message)
+
+    def test_github_event_message_strips_html_from_pr_summary(self):
+        payload = {
+            "action": "created",
+            "issue": {"title": "Corrigir login", "html_url": "https://x/2", "pull_request": {}},
+            "comment": {
+                "id": 14,
+                "user": {"login": "rogermyr", "type": "User"},
+                "body": 'Implementei o login.<br><a href="https://x/1">veja aqui</a>',
+            },
+        }
+        message = github_event_message("issue_comment", payload)
+        self.assertIn("Implementei o login.", message)
+        self.assertIn("veja aqui", message)
+        self.assertNotIn("<a href", message)
+
     def test_github_event_message_for_failed_workflow_run(self):
         payload = {
             "action": "completed",
