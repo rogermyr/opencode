@@ -18,9 +18,7 @@ GITHUB_REPO = os.environ.get("GITHUB_REPO", "rogermyr/opencode")
 
 REPOS = {
     "opencode": "rogermyr/opencode",
-    "licitaradar-frontend": "rogermyr/licita-frontend-vercel",
-    "licitaradar-backend": "rogermyr/licita_backend_vercel",
-    "licitaradar-worker": "rogermyr/vercel_saas",
+    "licitaradar": "rogermyr/licitaradar",
 }
 ALIAS_BY_REPO = {repo: alias for alias, repo in REPOS.items()}
 
@@ -65,9 +63,7 @@ HELP_TEXT = (
     "📁 REPOSITÓRIOS\n"
     "━━━━━━━━━━━━━━━━━━━━\n"
     "• /opencode <tarefa> — repositório opencode\n"
-    "• /licitaradar-frontend <tarefa>\n"
-    "• /licitaradar-backend <tarefa>\n"
-    "• /licitaradar-worker <tarefa>\n"
+    "• /licitaradar <tarefa>\n"
     "• /repos — lista os repositórios disponíveis (numerados)\n"
     "\n"
     "━━━━━━━━━━━━━━━━━━━━\n"
@@ -916,7 +912,7 @@ async def telegram_webhook(
         if number is None:
             notify(
                 "Informe o numero da issue, por exemplo: "
-                "/fechar 123 ou /fechar licitaradar-frontend 123."
+                "/fechar 123 ou /fechar licitaradar 123."
             )
             return {"ok": False, "stage": "empty"}
         if forced_repo is not None:
