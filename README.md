@@ -36,6 +36,7 @@ Telegram -> rota de API na Vercel (`/api/telegram`) -> comentário `/opencode <t
 - `/ajuda`, `/help` e `/start`: mostram a ajuda.
 - Responder uma mensagem anexa o texto respondido como contexto da tarefa.
 - A resposta do `/pergunta` chega pelo webhook `/api/github` quando o opencode comenta na issue marcada com a label `pergunta`.
+- Ao abrir um PR, o bot avisa no Telegram com o link e o resumo do que foi feito; o resumo publicado pelo opencode como comentário no PR também é encaminhado.
 
 Confiabilidade e segurança:
 
