@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -494,6 +495,47 @@ def telegram_payload(
     return payload
 
 
+TELEGRAM_SEND_ATTEMPTS = 3
+TELEGRAM_RETRY_DELAYS = (0.5, 1.5)
+
+
+def is_transient_telegram_error(exc: BaseException) -> bool:
+    """Indica se o erro de envio pode ser resolvido com uma nova tentativa."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if isinstance(exc, (ConnectionResetError, TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return True
+    return False
+
+
+def _send_telegram_chunk(url: str, payload: dict) -> None:
+    for attempt in range(1, TELEGRAM_SEND_ATTEMPTS + 1):
+        try:
+            _post_json(url, payload)
+        except Exception as exc:  # noqa: BLE001
+            if not is_transient_telegram_error(exc):
+                print(f"telegram: erro definitivo ao enviar mensagem: {exc}", flush=True)
+                raise
+            if attempt >= TELEGRAM_SEND_ATTEMPTS:
+                print(
+                    f"telegram: desistiu apos {TELEGRAM_SEND_ATTEMPTS} tentativas: {exc}",
+                    flush=True,
+                )
+                raise
+            delay = TELEGRAM_RETRY_DELAYS[attempt - 1]
+            print(
+                f"telegram: falha ao enviar mensagem "
+                f"(tentativa {attempt}/{TELEGRAM_SEND_ATTEMPTS}), retry em {delay}s: {exc}",
+                flush=True,
+            )
+            time.sleep(delay)
+        else:
+            print(f"telegram: mensagem enviada na tentativa {attempt}", flush=True)
+            return
+
+
 def send_message(
     bot_token: str,
     chat_id: int,
@@ -503,7 +545,7 @@ def send_message(
 ) -> None:
     for chunk in split_message(text):
         body = markdown_to_telegram_html(chunk) if parse_mode == "HTML" else chunk
-        _post_json(
+        _send_telegram_chunk(
             f"{TELEGRAM_API}/bot{bot_token}/sendMessage",
             telegram_payload(chat_id, body, reply_to, parse_mode),
         )
