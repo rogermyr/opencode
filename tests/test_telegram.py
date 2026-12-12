@@ -514,6 +514,14 @@ class PureFunctionTests(unittest.TestCase):
         self.assertIn("• veja", html)
         self.assertIn("• próximo", html)
 
+    def test_markdown_to_telegram_html_converts_relative_links(self):
+        html = markdown_to_telegram_html("[github run](/rogermyr/opencode/actions/runs/1)")
+        self.assertIn(
+            '<a href="https://github.com/rogermyr/opencode/actions/runs/1">github run</a>',
+            html,
+        )
+        self.assertNotIn("](/rogermyr", html)
+
     def test_format_repo_list(self):
         text = format_repo_list()
         self.assertIn("opencode", text)
