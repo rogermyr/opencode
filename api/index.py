@@ -625,6 +625,10 @@ def _github_error_message(exc: Exception) -> str:
 _MARKDOWN_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 _WORKING_TEXT = {"working", "working on it", "processando", "em andamento"}
 FAILED_RUN_CONCLUSIONS = {"failure", "timed_out", "action_required"}
+FAILED_DEPLOY_STATES = {"failure", "error"}
+DEPLOY_FIX_MARKER = "<!-- opencode deploy fix -->"
+DEPLOY_FIX_MAX_ATTEMPTS = 3
+_ISSUE_IN_REF = re.compile(r"issue[-_]?(\d+)", re.I)
 _VC_MARKER = re.compile(r"\[vc\]:\s*#\S+")
 _HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 _HTML_BREAK = re.compile(r"<br\s*/?>", re.I)
@@ -723,6 +727,155 @@ def format_workflow_failure(run: dict) -> str:
     if url:
         lines.append(url)
     return "\n".join(lines)
+
+
+def deployment_issue_number(deployment: dict) -> int | None:
+    """Descobre a issue pelo ref do deploy (ex.: opencode/issue46-...).
+
+    O opencode nomeia as branches a partir do numero da issue, entao o mesmo
+    numero identifica a issue onde o fix deve ser implementado.
+    """
+    ref = str((deployment or {}).get("ref") or "")
+    match = _ISSUE_IN_REF.search(ref)
+    if match:
+        return int(match.group(1))
+    payload = (deployment or {}).get("payload") or {}
+    for key in ("issue_number", "number"):
+        try:
+            number = int(payload.get(key))
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            return number
+    return None
+
+
+def build_deploy_fix_target(payload: dict) -> dict | None:
+    """Monta o pedido de correcao para o deploy que falhou, na mesma issue.
+
+    Retorna None quando o evento nao e uma falha de deploy ou quando nao da
+    para identificar a issue de origem. Nesse caso o Telegram ainda avisa.
+    """
+    status = payload.get("deployment_status") or {}
+    state = str(status.get("state") or "").strip().lower()
+    if state not in FAILED_DEPLOY_STATES:
+        return None
+    deployment = payload.get("deployment") or {}
+    number = deployment_issue_number(deployment)
+    if number is None:
+        return None
+
+    repo = str((payload.get("repository") or {}).get("full_name") or GITHUB_REPO)
+    environment = str(deployment.get("environment") or "").strip()
+    ref = str(deployment.get("ref") or "").strip()
+    description = str(status.get("description") or "").strip()
+    details_url = str(
+        status.get("target_url")
+        or status.get("environment_url")
+        or status.get("log_url")
+        or ""
+    ).strip()
+
+    lines = [
+        "/opencode O deploy falhou. Corrija o erro dentro do contexto desta "
+        "mesma issue, sem criar outra issue.",
+        "",
+    ]
+    if environment:
+        lines.append(f"- Ambiente: {environment}")
+    if ref:
+        lines.append(f"- Ref: {ref}")
+    if description:
+        lines.append(f"- Erro: {description}")
+    if details_url:
+        lines.append(f"- Detalhes: {details_url}")
+    lines += ["", DEPLOY_FIX_MARKER]
+
+    return {
+        "repo": repo,
+        "number": number,
+        "body": "\n".join(lines).strip(),
+        "environment": environment,
+        "ref": ref,
+        "description": description,
+        "url": details_url,
+    }
+
+
+def count_deploy_fix_attempts(repo: str, number: int, headers: dict) -> int:
+    """Conta quantas correcoes automaticas ja foram pedidas nessa issue.
+
+    O limite evita um loop infinito quando o deploy continua falhando depois
+    de cada tentativa de correcao.
+    """
+    url = f"{GITHUB_API}/repos/{repo}/issues/{number}/comments?per_page=100"
+    try:
+        comments = _get_json(url, headers)
+    except Exception as exc:  # noqa: BLE001
+        print(f"github: falha ao ler comentarios da issue #{number}: {exc}", flush=True)
+        return DEPLOY_FIX_MAX_ATTEMPTS
+    if not isinstance(comments, list):
+        return DEPLOY_FIX_MAX_ATTEMPTS
+    return sum(1 for comment in comments if DEPLOY_FIX_MARKER in str(comment.get("body") or ""))
+
+
+def request_deploy_fix(target: dict, headers: dict) -> bool:
+    """Comenta o pedido de correcao na mesma issue, respeitando o limite."""
+    attempts = count_deploy_fix_attempts(target["repo"], target["number"], headers)
+    if attempts >= DEPLOY_FIX_MAX_ATTEMPTS:
+        print(
+            f"github: limite de correcoes automaticas atingido na issue #{target['number']}",
+            flush=True,
+        )
+        return False
+    try:
+        _post_json(
+            f"{GITHUB_API}/repos/{target['repo']}/issues/{target['number']}/comments",
+            {"body": target["body"]},
+            headers,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"github: falha ao pedir correcao do deploy: {exc}", flush=True)
+        return False
+    return True
+
+
+def format_deploy_failure(payload: dict) -> str | None:
+    """Aviso enviado ao Telegram quando um deploy falha."""
+    status = payload.get("deployment_status") or {}
+    state = str(status.get("state") or "").strip().lower()
+    if state not in FAILED_DEPLOY_STATES:
+        return None
+    deployment = payload.get("deployment") or {}
+    ref = str(deployment.get("ref") or "").strip() or "desconhecida"
+    environment = str(deployment.get("environment") or "").strip()
+    description = str(status.get("description") or "").strip()
+    url = str(
+        status.get("target_url")
+        or status.get("environment_url")
+        or status.get("log_url")
+        or ""
+    ).strip()
+    lines = [f'⚠️ O deploy da ref "{ref}" falhou.']
+    if environment:
+        lines.append(f"Ambiente: {environment}")
+    if description:
+        lines.append(description)
+    if url:
+        lines.append(url)
+    return "\n".join(lines)
+
+
+def event_dedupe_comment(event: str, payload: dict) -> dict:
+    """Chave usada para nao reenviar o mesmo aviso de deploy."""
+    if event == "deployment_status":
+        deployment = payload.get("deployment") or {}
+        status = payload.get("deployment_status") or {}
+        return {
+            "id": deployment.get("id"),
+            "body": f"{status.get('id')}:{status.get('state')}",
+        }
+    return payload.get("comment") or {}
 
 
 def refresh_edited_comment(payload: dict) -> dict:
@@ -840,6 +993,9 @@ def github_event_message(event: str, payload: dict) -> str | None:
         if str(run.get("conclusion") or "") not in FAILED_RUN_CONCLUSIONS:
             return None
         return format_workflow_failure(run)
+
+    if event == "deployment_status":
+        return format_deploy_failure(payload)
 
     return None
 
@@ -1120,11 +1276,26 @@ async def github_webhook(request: Request):
         payload = refresh_edited_comment(payload)
 
     message = github_event_message(event, payload)
+    if message and not should_forward_answer(event_dedupe_comment(event, payload)):
+        print("github: resposta duplicada ignorada", flush=True)
+        return {"ok": True, "duplicate": True}
+
+    # Quando um deploy falha, o fix continua na mesma issue: o bot comenta
+    # /opencode nela para o agente corrigir, em vez de abrir uma issue nova.
+    fix_target = build_deploy_fix_target(payload) if event == "deployment_status" else None
+    if fix_target:
+        headers = github_headers()
+        if headers and request_deploy_fix(fix_target, headers):
+            issue_url = f"{GITHUB_WEB}/{fix_target['repo']}/issues/{fix_target['number']}"
+            note = (
+                f"Correção automática solicitada na mesma issue "
+                f"#{fix_target['number']}:\n{issue_url}"
+            )
+            message = f"{message}\n\n{note}" if message else note
+        elif not headers:
+            print("github: GITHUB_TOKEN ausente para pedir correcao do deploy", flush=True)
 
     if message and bot_token and chat_id:
-        if not should_forward_answer(payload.get("comment") or {}):
-            print("github: resposta duplicada ignorada", flush=True)
-            return {"ok": True, "duplicate": True}
         try:
             send_message(bot_token, int(chat_id), message, parse_mode="HTML")
         except Exception as exc:  # noqa: BLE001
