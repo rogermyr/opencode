@@ -21,6 +21,7 @@ GITHUB_REPO = os.environ.get("GITHUB_REPO", "rogermyr/opencode")
 REPOS = {
     "opencode": "rogermyr/opencode",
     "licitaradar": "rogermyr/licitaradar",
+    "aijudi": "rogermyr/aijudi",
 }
 ALIAS_BY_REPO = {repo: alias for alias, repo in REPOS.items()}
 
@@ -66,6 +67,7 @@ HELP_TEXT = (
     "━━━━━━━━━━━━━━━━━━━━\n"
     "• /opencode <tarefa> — repositório opencode\n"
     "• /licitaradar <tarefa>\n"
+    "• /aijudi <tarefa>\n"
     "• /repos — lista os repositórios disponíveis (numerados)\n"
     "\n"
     "━━━━━━━━━━━━━━━━━━━━\n"

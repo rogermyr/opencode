@@ -144,10 +144,12 @@ class PureFunctionTests(unittest.TestCase):
     def test_parse_command(self):
         self.assertEqual(parse_command("/opencode corrigir"), (index.REPOS["opencode"], "corrigir"))
         self.assertEqual(parse_command("/licitaradar corrigir"), (index.REPOS["licitaradar"], "corrigir"))
+        self.assertEqual(parse_command("/aijudi corrigir"), (index.REPOS["aijudi"], "corrigir"))
         self.assertEqual(parse_command("tarefa solta"), (index.GITHUB_REPO, "tarefa solta"))
 
     def test_resolve_repo(self):
         self.assertEqual(resolve_repo("licitaradar corrigir"), (index.REPOS["licitaradar"], "corrigir"))
+        self.assertEqual(resolve_repo("aijudi corrigir"), (index.REPOS["aijudi"], "corrigir"))
         self.assertEqual(resolve_repo("outro/repo corrigir"), ("outro/repo", "corrigir"))
         self.assertEqual(resolve_repo("corrigir algo"), (index.GITHUB_REPO, "corrigir algo"))
         self.assertEqual(resolve_repo(""), (index.GITHUB_REPO, ""))
@@ -546,6 +548,8 @@ class PureFunctionTests(unittest.TestCase):
     def test_format_repo_list(self):
         text = format_repo_list()
         self.assertIn("opencode", text)
+        self.assertIn("licitaradar", text)
+        self.assertIn("aijudi", text)
         self.assertIn("1)", text)
         self.assertIn("escolha pelo numero", text)
 
@@ -556,6 +560,7 @@ class PureFunctionTests(unittest.TestCase):
             self.assertIn(f"{position})", text)
             self.assertIn(repo, text)
         self.assertIn("respondendo com o numero", text)
+        self.assertIn("aijudi (rogermyr/aijudi)", text)
 
     def test_parse_repo_selection(self):
         choices = list(index.REPOS.values())
@@ -780,6 +785,60 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual(len(issue_calls), 1)
         self.assertIn(index.REPOS["opencode"], issue_calls[0][0])
         self.assertEqual(index.get_pending(42), None)
+
+    def test_aijudi_alias_creates_issue_in_aijudi_repo(self):
+        calls = []
+
+        def fake_post_json(url, payload, headers=None):
+            calls.append((url, payload, headers))
+            if url.endswith("/issues"):
+                return {"number": 8, "html_url": "https://github.com/rogermyr/aijudi/issues/8"}
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
+            result = run_webhook(build_update("/aijudi corrigir o bot", update_id=1, message_id=21))
+
+        repo = "rogermyr/aijudi"
+        self.assertEqual(index.REPOS["aijudi"], repo)
+        self.assertEqual(result, {"ok": True, "issue": "https://github.com/rogermyr/aijudi/issues/8"})
+        issue_calls = [c for c in calls if c[0].endswith("/issues")]
+        self.assertEqual(len(issue_calls), 1)
+        self.assertIn(repo, issue_calls[0][0])
+        self.assertEqual(issue_calls[0][1]["title"], "corrigir o bot")
+        send_calls = [c for c in calls if "sendMessage" in c[0]]
+        self.assertEqual(send_calls[-1][1]["reply_to_message_id"], 21)
+
+    def test_numbered_selection_can_choose_aijudi(self):
+        calls = []
+
+        def fake_post_json(url, payload, headers=None):
+            calls.append((url, payload, headers))
+            if url.endswith("/issues"):
+                return {"number": 8, "html_url": "https://github.com/rogermyr/aijudi/issues/8"}
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        choices = list(index.REPOS.values())
+        aijudi_index = str(choices.index("rogermyr/aijudi") + 1)
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(index, "_post_json", fake_post_json):
+            first = run_webhook(build_update("Corrigir o bot", update_id=1))
+            self.assertEqual(first, {"ok": True, "stage": "choose_repo"})
+            self.assertIn(f"{aijudi_index}) aijudi (rogermyr/aijudi)", calls[0][1]["text"])
+            second = run_webhook(build_update(aijudi_index, update_id=2))
+
+        self.assertEqual(second, {"ok": True, "issue": "https://github.com/rogermyr/aijudi/issues/8"})
+        issue_calls = [c for c in calls if c[0].endswith("/issues")]
+        self.assertEqual(len(issue_calls), 1)
+        self.assertIn("rogermyr/aijudi", issue_calls[0][0])
 
     def test_status_without_repo_asks_for_selection(self):
         posted = []
