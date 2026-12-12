@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -1083,6 +1084,73 @@ class GithubWebhookTests(unittest.TestCase):
         self.assertIn("falhou", sent[0]["text"])
         self.assertIn("Corrigir login", sent[0]["text"])
         self.assertIn("actions/runs/1", sent[0]["text"])
+
+
+class SendMessageRetryTests(unittest.TestCase):
+    def _logs(self, print_mock):
+        return " ".join(
+            str(arg) for call in print_mock.call_args_list for arg in call.args
+        )
+
+    def test_success_on_first_attempt(self):
+        with mock.patch.object(index, "_post_json") as post, mock.patch.object(
+            index.time, "sleep"
+        ) as sleep, mock.patch("builtins.print") as log:
+            index.send_message("token", 7, "oi")
+
+        post.assert_called_once()
+        sleep.assert_not_called()
+        self.assertIn("mensagem enviada na tentativa 1", self._logs(log))
+
+    def test_success_after_transient_failure(self):
+        post = mock.Mock(side_effect=[ConnectionResetError("reset"), {}])
+        with mock.patch.object(index, "_post_json", post), mock.patch.object(
+            index.time, "sleep"
+        ) as sleep, mock.patch("builtins.print") as log:
+            index.send_message("token", 7, "oi")
+
+        self.assertEqual(post.call_count, 2)
+        sleep.assert_called_once_with(0.5)
+        logs = self._logs(log)
+        self.assertIn("tentativa 1/3", logs)
+        self.assertIn("mensagem enviada na tentativa 2", logs)
+        self.assertNotIn("token", logs)
+
+    def test_gives_up_after_three_transient_failures(self):
+        post = mock.Mock(
+            side_effect=[
+                ConnectionResetError("reset"),
+                urllib.error.URLError("network"),
+                TimeoutError("timed out"),
+            ]
+        )
+        with mock.patch.object(index, "_post_json", post), mock.patch.object(
+            index.time, "sleep"
+        ) as sleep, mock.patch("builtins.print") as log:
+            with self.assertRaises(TimeoutError):
+                index.send_message("token", 7, "oi")
+
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.5, 1.5])
+        logs = self._logs(log)
+        self.assertIn("desistiu apos 3 tentativas", logs)
+        self.assertNotIn("token", logs)
+
+    def test_http_400_is_not_retried(self):
+        error = urllib.error.HTTPError(
+            index.TELEGRAM_API, 400, "Bad Request", {}, None
+        )
+        post = mock.Mock(side_effect=error)
+        with mock.patch.object(index, "_post_json", post), mock.patch.object(
+            index.time, "sleep"
+        ) as sleep, mock.patch("builtins.print") as log:
+            with self.assertRaises(urllib.error.HTTPError):
+                index.send_message("token", 7, "oi")
+
+        self.assertEqual(post.call_count, 1)
+        sleep.assert_not_called()
+        self.assertIn("erro definitivo", self._logs(log))
+        error.close()
 
 
 if __name__ == "__main__":
