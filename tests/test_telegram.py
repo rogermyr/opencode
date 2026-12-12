@@ -1094,6 +1094,102 @@ class GithubWebhookTests(unittest.TestCase):
         self.assertIn("<code>urllib</code>", sent[0]["text"])
         self.assertNotIn("**", sent[0]["text"])
 
+    def test_question_answer_closes_issue(self):
+        payload = {
+            "action": "created",
+            "repository": {"full_name": "rogermyr/opencode"},
+            "issue": {
+                "title": "Pergunta: Como?",
+                "labels": [{"name": "pergunta"}],
+                "number": 46,
+            },
+            "comment": {"id": 9, "body": "A resposta e 42."},
+        }
+        raw, headers, secret = self._delivery(payload)
+        sent = []
+        patches = []
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "GITHUB_TOKEN": "gh",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: sent.append(payload) or {}
+        ), mock.patch.object(
+            index,
+            "_patch_json",
+            lambda url, payload, headers=None: patches.append((url, payload)) or {},
+        ):
+            result = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(
+            patches,
+            [(f"{index.GITHUB_API}/repos/rogermyr/opencode/issues/46", {"state": "closed"})],
+        )
+
+    def test_question_answer_closes_issue_using_html_url(self):
+        payload = {
+            "action": "created",
+            "issue": {
+                "title": "Pergunta: Como?",
+                "labels": [],
+                "html_url": "https://github.com/rogermyr/opencode/issues/46",
+            },
+            "comment": {"id": 2, "body": "A resposta e 42."},
+        }
+        raw, headers, secret = self._delivery(payload)
+        patches = []
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "GITHUB_TOKEN": "gh",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: {}
+        ), mock.patch.object(
+            index,
+            "_patch_json",
+            lambda url, payload, headers=None: patches.append((url, payload)) or {},
+        ):
+            asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(
+            patches,
+            [(f"{index.GITHUB_API}/repos/rogermyr/opencode/issues/46", {"state": "closed"})],
+        )
+
+    def test_normal_issue_comment_does_not_close_issue(self):
+        payload = {
+            "action": "created",
+            "repository": {"full_name": "rogermyr/opencode"},
+            "issue": {
+                "title": "Corrigir login",
+                "labels": [],
+                "number": 12,
+                "html_url": "https://github.com/rogermyr/opencode/issues/12",
+            },
+            "comment": {"id": 3, "body": "Comentario qualquer."},
+        }
+        raw, headers, secret = self._delivery(payload)
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "GITHUB_TOKEN": "gh",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: {}
+        ), mock.patch.object(
+            index, "_patch_json", lambda *a, **k: self.fail("nao deveria encerrar")
+        ):
+            result = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(result, {"ok": True})
+
     def test_duplicate_answer_delivery_is_sent_once(self):
         payload = {
             "action": "created",

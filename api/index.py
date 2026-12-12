@@ -709,6 +709,51 @@ def is_question_issue(issue: dict) -> bool:
     return title.startswith("pergunta:")
 
 
+_ISSUE_HTML_URL = re.compile(
+    r"^https?://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)"
+)
+
+
+def question_issue_ref(payload: dict) -> tuple[str, int] | None:
+    """Descobre repo e numero da issue de pergunta a partir do payload do webhook."""
+    issue = payload.get("issue") or {}
+    if not is_question_issue(issue):
+        return None
+    repo = (payload.get("repository") or {}).get("full_name")
+    number = issue.get("number")
+    if not repo or not isinstance(number, int):
+        match = _ISSUE_HTML_URL.match(str(issue.get("html_url") or ""))
+        if match:
+            repo = repo or match.group(1)
+            if not isinstance(number, int):
+                number = int(match.group(2))
+    if not repo or not isinstance(number, int):
+        return None
+    return str(repo), number
+
+
+def close_question_issue(payload: dict) -> bool:
+    """Encerra a issue de /pergunta depois que a resposta foi entregue."""
+    ref = question_issue_ref(payload)
+    if ref is None:
+        return False
+    headers = github_headers()
+    if not headers:
+        return False
+    repo, number = ref
+    try:
+        _patch_json(
+            f"{GITHUB_API}/repos/{repo}/issues/{number}",
+            {"state": "closed"},
+            headers,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"github: falha ao encerrar issue de pergunta: {exc}", flush=True)
+        return False
+    print(f"github: issue de pergunta encerrada {repo}#{number}", flush=True)
+    return True
+
+
 def is_opencode_workflow(run: dict) -> bool:
     """Garante que so avisamos falhas do fluxo do opencode."""
     name = str(run.get("name") or "").strip().lower()
@@ -1173,5 +1218,8 @@ async def github_webhook(request: Request):
             send_message(bot_token, int(chat_id), message, parse_mode="HTML")
         except Exception as exc:  # noqa: BLE001
             print(f"telegram: falha ao notificar PR: {exc}", flush=True)
+
+    if message and event == "issue_comment":
+        close_question_issue(payload)
 
     return {"ok": True}
