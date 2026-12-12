@@ -14,6 +14,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 app = FastAPI(title="opencode")
 
 GITHUB_API = "https://api.github.com"
+GITHUB_WEB = "https://github.com"
 TELEGRAM_API = "https://api.telegram.org"
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "rogermyr/opencode")
 
@@ -421,7 +422,7 @@ _HEADER = re.compile(r"^#{1,6}\s*(.+?)\s*$", re.M)
 _BOLD = re.compile(r"(\*\*|__)(.+?)\1", re.S)
 _ITALIC = re.compile(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", re.S)
 _STRIKE = re.compile(r"~~(.+?)~~", re.S)
-_LINK = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_LINK = re.compile(r"\[([^\]]+)\]\(((?:https?://|/)[^)\s]+)\)")
 _BULLET = re.compile(r"^[\t ]*[-*+]\s+", re.M)
 
 
@@ -450,6 +451,14 @@ def markdown_to_telegram_html(text: str) -> str:
         code = match.group(1).rstrip("\n")
         return stash(f"<pre>{escape_html(code)}</pre>")
 
+    def link(match: re.Match) -> str:
+        label, url = match.group(1), match.group(2)
+        # O rodape do opencode usa links relativos ("/dono/repo/actions/runs/...").
+        # O Telegram so aceita URLs absolutas, entao completamos com o site do GitHub.
+        if url.startswith("/"):
+            url = f"{GITHUB_WEB}{url}"
+        return f'<a href="{url}">{label}</a>'
+
     text = _CODE_BLOCK.sub(code_block, text)
     text = _INLINE_CODE.sub(lambda m: stash(f"<code>{escape_html(m.group(1))}</code>"), text)
     text = escape_html(text)
@@ -458,7 +467,7 @@ def markdown_to_telegram_html(text: str) -> str:
     text = _BOLD.sub(r"<b>\2</b>", text)
     text = _STRIKE.sub(r"<s>\1</s>", text)
     text = _ITALIC.sub(r"<i>\1</i>", text)
-    text = _LINK.sub(r'<a href="\2">\1</a>', text)
+    text = _LINK.sub(link, text)
     text = _BULLET.sub("• ", text)
 
     for index, html in enumerate(tokens):
