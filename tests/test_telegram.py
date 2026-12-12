@@ -479,6 +479,74 @@ class PureFunctionTests(unittest.TestCase):
             )
         )
 
+    def test_deployment_issue_number_from_branch_ref(self):
+        self.assertEqual(
+            index.deployment_issue_number({"ref": "opencode/issue46-20261212001053"}),
+            46,
+        )
+        self.assertEqual(
+            index.deployment_issue_number({"ref": "refs/heads/opencode/issue7-20261212"}),
+            7,
+        )
+        self.assertIsNone(index.deployment_issue_number({"ref": "main"}))
+        self.assertIsNone(index.deployment_issue_number({}))
+
+    def test_build_deploy_fix_target_keeps_same_issue(self):
+        payload = {
+            "deployment": {
+                "id": 1,
+                "ref": "opencode/issue46-20261212001053",
+                "environment": "Preview",
+            },
+            "deployment_status": {
+                "state": "failure",
+                "description": "Build failed",
+                "target_url": "https://vercel.com/deploy/1",
+            },
+            "repository": {"full_name": "rogermyr/opencode"},
+        }
+        target = index.build_deploy_fix_target(payload)
+        self.assertEqual(target["repo"], "rogermyr/opencode")
+        self.assertEqual(target["number"], 46)
+        self.assertTrue(target["body"].startswith("/opencode "))
+        self.assertIn("mesma issue", target["body"])
+        self.assertIn("Build failed", target["body"])
+        self.assertIn("https://vercel.com/deploy/1", target["body"])
+        self.assertIn(index.DEPLOY_FIX_MARKER, target["body"])
+
+    def test_build_deploy_fix_target_ignores_success_and_unknown_issue(self):
+        success = {
+            "deployment": {"ref": "opencode/issue46-20261212001053"},
+            "deployment_status": {"state": "success"},
+        }
+        self.assertIsNone(index.build_deploy_fix_target(success))
+        unknown = {
+            "deployment": {"ref": "main"},
+            "deployment_status": {"state": "failure"},
+        }
+        self.assertIsNone(index.build_deploy_fix_target(unknown))
+
+    def test_format_deploy_failure_for_telegram(self):
+        payload = {
+            "deployment": {"ref": "opencode/issue46-20261212001053", "environment": "Preview"},
+            "deployment_status": {
+                "state": "error",
+                "description": "Deploy error",
+                "target_url": "https://vercel.com/deploy/1",
+            },
+        }
+        message = index.format_deploy_failure(payload)
+        self.assertIn("falhou", message)
+        self.assertIn("opencode/issue46-20261212001053", message)
+        self.assertIn("Preview", message)
+        self.assertIn("Deploy error", message)
+        self.assertIn("https://vercel.com/deploy/1", message)
+        self.assertIsNone(
+            index.format_deploy_failure(
+                {"deployment": {"ref": "main"}, "deployment_status": {"state": "success"}}
+            )
+        )
+
     def test_split_message_respects_limit(self):
         chunks = split_message("a" * 5000, limit=4096)
         self.assertEqual(len(chunks), 2)
@@ -1092,6 +1160,113 @@ class GithubWebhookTests(unittest.TestCase):
         self.assertIn("falhou", sent[0]["text"])
         self.assertIn("Corrigir login", sent[0]["text"])
         self.assertIn("actions/runs/1", sent[0]["text"])
+
+    def _deploy_payload(self, state="failure", ref="opencode/issue46-20261212001053"):
+        return {
+            "action": "created",
+            "deployment": {"id": 9001, "ref": ref, "environment": "Preview"},
+            "deployment_status": {
+                "id": 55,
+                "state": state,
+                "description": "Build failed",
+                "target_url": "https://vercel.com/deploy/1",
+            },
+            "repository": {"full_name": "rogermyr/opencode"},
+        }
+
+    def test_failed_deploy_requests_fix_in_same_issue(self):
+        payload = self._deploy_payload()
+        raw, headers, secret = self._delivery(payload, event="deployment_status")
+        posted = []
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "GITHUB_TOKEN": "gh",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: []
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: posted.append((url, payload)) or {}
+        ):
+            result = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(result, {"ok": True})
+        comment_calls = [c for c in posted if c[0].endswith("/issues/46/comments")]
+        self.assertEqual(len(comment_calls), 1)
+        self.assertIn("rogermyr/opencode", comment_calls[0][0])
+        self.assertTrue(comment_calls[0][1]["body"].startswith("/opencode "))
+        self.assertIn(index.DEPLOY_FIX_MARKER, comment_calls[0][1]["body"])
+        send_calls = [c for c in posted if "sendMessage" in c[0]]
+        self.assertEqual(len(send_calls), 1)
+        self.assertIn("mesma issue #46", send_calls[0][1]["text"])
+        self.assertIn("Build failed", send_calls[0][1]["text"])
+
+    def test_failed_deploy_stops_after_attempt_limit(self):
+        payload = self._deploy_payload()
+        raw, headers, secret = self._delivery(payload, event="deployment_status")
+        posted = []
+        existing = [{"body": index.DEPLOY_FIX_MARKER}] * index.DEPLOY_FIX_MAX_ATTEMPTS
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "GITHUB_TOKEN": "gh",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: existing
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: posted.append((url, payload)) or {}
+        ):
+            result = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(result, {"ok": True})
+        self.assertFalse(any(c[0].endswith("/issues/46/comments") for c in posted))
+        send_calls = [c for c in posted if "sendMessage" in c[0]]
+        self.assertEqual(len(send_calls), 1)
+        self.assertNotIn("mesma issue #46", send_calls[0][1]["text"])
+
+    def test_successful_deploy_is_ignored(self):
+        payload = self._deploy_payload(state="success")
+        raw, headers, secret = self._delivery(payload, event="deployment_status")
+        posted = []
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "GITHUB_TOKEN": "gh",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda *a, **k: self.fail("nao deveria consultar o GitHub")
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: posted.append((url, payload)) or {}
+        ):
+            result = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(posted, [])
+
+    def test_duplicate_deploy_delivery_is_ignored(self):
+        payload = self._deploy_payload()
+        raw, headers, secret = self._delivery(payload, event="deployment_status")
+        posted = []
+        env = {
+            "GITHUB_WEBHOOK_SECRET": secret,
+            "GITHUB_TOKEN": "gh",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: []
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: posted.append((url, payload)) or {}
+        ):
+            first = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+            second = asyncio.run(index.github_webhook(FakeGithubRequest(raw, headers)))
+
+        self.assertEqual(first, {"ok": True})
+        self.assertEqual(second, {"ok": True, "duplicate": True})
+        self.assertEqual(len([c for c in posted if c[0].endswith("/issues/46/comments")]), 1)
 
 
 class SendMessageRetryTests(unittest.TestCase):

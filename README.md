@@ -47,6 +47,7 @@ Confiabilidade e segurança:
 - Comandos desconhecidos não criam issues por engano.
 - O placeholder `Working...` do opencode é ignorado; se o evento `edited` chegar desatualizado, a resposta final é relida pela API do GitHub e não é reenviada em duplicidade.
 - Quando o fluxo do opencode falha (`workflow_run` com `failure`, `timed_out` ou `action_required`), o bot avisa no Telegram com o título da execução e o link do run.
+- Quando o deploy de uma branch do opencode falha (`deployment_status` com `failure` ou `error`), o bot identifica a issue pelo ref (ex.: `opencode/issue46-...`) e comenta `/opencode` na mesma issue para o agente implementar o fix, sem abrir outra issue. O limite de `DEPLOY_FIX_MAX_ATTEMPTS` tentativas evita loop quando o deploy continua falhando; o Telegram avisa em todos os casos.
 
 ## App base
 
