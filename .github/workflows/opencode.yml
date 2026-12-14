@@ -27,10 +27,64 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Watchdog de limite gratuito do opencode
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          NUMERO: ${{ github.event.issue.number || github.event.pull_request.number }}
+        run: |
+          cat > "$RUNNER_TEMP/watchdog.sh" <<'EOS'
+          #!/usr/bin/env bash
+          MARKER="$RUNNER_TEMP/watchdog-start"
+          touch "$MARKER"
+          PADRAO='FreeUsageLimitError|Free usage limit reached|Free limit reached'
+          # Vigia por no máximo 40 minutos.
+          for i in $(seq 1 240); do
+            for f in "$HOME"/.local/share/opencode/log/*.log; do
+              [ -f "$f" ] || continue
+              [ "$f" -nt "$MARKER" ] || continue
+              if grep -qiE "$PADRAO" "$f"; then
+                MSG="Limite gratuito do opencode atingido em ${REPO}. Action cancelada: ${RUN_URL}"
+                curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                  --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+                  --data-urlencode "text=${MSG}" > /dev/null || true
+                if [ -n "$NUMERO" ]; then
+                  gh issue comment "$NUMERO" --repo "$REPO" \
+                    --body "Parou por limite gratuito do opencode (free usage limit reached). A Action foi cancelada automaticamente. Retomar depois do reset da cota: ${RUN_URL}" || true
+                fi
+                gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/cancel" || true
+                exit 0
+              fi
+            done
+            sleep 10
+          done
+          EOS
+          chmod +x "$RUNNER_TEMP/watchdog.sh"
+          nohup "$RUNNER_TEMP/watchdog.sh" > "$RUNNER_TEMP/watchdog.log" 2>&1 < /dev/null &
+          echo "Watchdog iniciado (PID $!)."
+
       - name: Run OpenCode
+        id: opencode
+        timeout-minutes: 25
         uses: anomalyco/opencode/github@latest
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         with:
           model: opencode/deepseek-v4.1-flash-free
-          
+
+      - name: Avisar no Telegram se o agente falhar ou der timeout
+        if: always() && steps.opencode.outcome == 'failure'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          MSG="O opencode terminou com erro ou timeout em ${REPO} (pode ser limite gratuito). Confira: ${RUN_URL}"
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${MSG}" > /dev/null || true
