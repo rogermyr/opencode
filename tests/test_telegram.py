@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import os
 import sys
@@ -48,6 +49,7 @@ except ModuleNotFoundError:  # permite rodar os testes sem as dependencias insta
 import api.index as index
 from api.index import (
     HELP_TEXT,
+    PR_COMMENT_PERMISSIONS,
     build_issue_payload,
     build_question_comment,
     build_question_payload,
@@ -55,6 +57,7 @@ from api.index import (
     extract_context,
     extract_task,
     format_issues,
+    format_pr_menu,
     format_pulls,
     format_repo_list,
     format_repo_menu,
@@ -70,6 +73,7 @@ from api.index import (
     parse_repo_selection,
     rate_limited,
     refresh_edited_comment,
+    remember_pr_flow,
     resolve_repo,
     should_forward_answer,
     split_command,
@@ -101,6 +105,22 @@ def build_update(text, update_id=None, message_id=None, reply_text=None):
 def run_webhook(update, headers=None):
     request = FakeRequest(update)
     return asyncio.run(index.telegram_webhook(request, headers))
+
+
+PULLS = [
+    {
+        "number": 12,
+        "title": "Corrigir login",
+        "html_url": "https://github.com/rogermyr/opencode/pull/12",
+        "head": {"ref": "fix/login"},
+    },
+    {
+        "number": 13,
+        "title": "Ajustar o README",
+        "html_url": "https://github.com/rogermyr/opencode/pull/13",
+        "head": {"ref": "docs/readme"},
+    },
+]
 
 
 class PureFunctionTests(unittest.TestCase):
@@ -572,6 +592,27 @@ class PureFunctionTests(unittest.TestCase):
         self.assertTrue(is_repo_selection("2"))
         self.assertFalse(is_repo_selection("duas"))
 
+    def test_format_pr_menu_is_numbered_with_branch(self):
+        text = format_pr_menu("rogermyr/opencode", PULLS)
+        self.assertIn("PRs abertos em rogermyr/opencode", text)
+        self.assertIn("1) #12 Corrigir login (branch: fix/login)", text)
+        self.assertIn("2) #13 Ajustar o README (branch: docs/readme)", text)
+        long_title = format_pr_menu(
+            "r/r", [{"number": 1, "title": "x" * 100, "head": {"ref": "b"}}]
+        )
+        self.assertIn("…", long_title)
+        self.assertNotIn("x" * 100, long_title)
+
+    def test_pr_flow_expires_after_ttl(self):
+        index._pending_repos.clear()
+        remember_pr_flow(42, "repo", choices=list(index.REPOS.values()), now=1000)
+        self.assertIsNotNone(
+            index.get_pending(42, now=1000 + index.PENDING_REPO_TTL)
+        )
+        self.assertIsNone(
+            index.get_pending(42, now=1001 + index.PENDING_REPO_TTL)
+        )
+
     def test_format_status_and_lists(self):
         items = [
             {"number": 1, "title": "Issue", "html_url": "https://x/1"},
@@ -978,6 +1019,323 @@ class WebhookTests(unittest.TestCase):
             result = run_webhook(build_update("/fechar sem numero"))
         self.assertEqual(result, {"ok": False, "stage": "empty"})
         self.assertTrue(all("github.com" not in url for url in posted))
+
+    def test_pr_asks_for_numbered_repo(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ), mock.patch.object(index, "_get_json", lambda *a, **k: self.fail("nao deveria listar PRs")):
+            result = run_webhook(build_update("/pr", update_id=1))
+
+        self.assertEqual(result, {"ok": True, "stage": "choose_repo", "command": "pr"})
+        send_calls = [c for c in calls if "sendMessage" in c[0]]
+        self.assertEqual(len(send_calls), 1)
+        self.assertIn("Escolha o repositorio", send_calls[0][1]["text"])
+        self.assertIn("1)", send_calls[0][1]["text"])
+        self.assertEqual(index.get_pending(42)["stage"], "repo")
+
+    def test_pr_repo_choice_lists_open_prs_numbered(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: PULLS
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ):
+            first = run_webhook(build_update("/pr", update_id=1))
+            second = run_webhook(build_update("1", update_id=2))
+
+        chosen = list(index.REPOS.values())[0]
+        self.assertEqual(first, {"ok": True, "stage": "choose_repo", "command": "pr"})
+        self.assertEqual(second, {"ok": True, "stage": "choose_pr", "repo": chosen})
+        text = [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        self.assertIn(f"PRs abertos em {chosen}", text)
+        self.assertIn("1) #12 Corrigir login (branch: fix/login)", text)
+        self.assertIn("2) #13 Ajustar o README (branch: docs/readme)", text)
+        self.assertEqual(index.get_pending(42)["stage"], "pr")
+
+    def test_pr_repo_without_open_prs_ends_flow(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: []
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ):
+            run_webhook(build_update("/pr", update_id=1))
+            result = run_webhook(build_update("1", update_id=2))
+
+        chosen = list(index.REPOS.values())[0]
+        self.assertEqual(result, {"ok": True, "stage": "no_prs", "repo": chosen})
+        text = [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        self.assertIn(f"Nenhum PR aberto em {chosen}", text)
+        self.assertIsNone(index.get_pending(42))
+
+    def test_pr_choice_asks_for_instruction(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: PULLS
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ):
+            run_webhook(build_update("/pr", update_id=1))
+            run_webhook(build_update("1", update_id=2))
+            result = run_webhook(build_update("2", update_id=3))
+
+        chosen = list(index.REPOS.values())[0]
+        self.assertEqual(
+            result,
+            {
+                "ok": True,
+                "stage": "choose_instruction",
+                "repo": chosen,
+                "pr": PULLS[1]["html_url"],
+            },
+        )
+        text = [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        self.assertIn("Envie a instrucao", text)
+        pending = index.get_pending(42)
+        self.assertEqual(pending["stage"], "instruction")
+        self.assertEqual(pending["number"], 13)
+
+    def test_pr_instruction_comments_on_selected_pr(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: PULLS
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ):
+            run_webhook(build_update("/pr", update_id=1))
+            run_webhook(build_update("1", update_id=2))
+            run_webhook(build_update("1", update_id=3))
+            result = run_webhook(build_update("corrigir o login", update_id=4, message_id=9))
+
+        chosen = list(index.REPOS.values())[0]
+        comment_calls = [
+            c
+            for c in calls
+            if c[0].startswith(index.GITHUB_API) and c[0].endswith("/comments")
+        ]
+        self.assertEqual(len(comment_calls), 1)
+        self.assertEqual(
+            comment_calls[0][0],
+            f"{index.GITHUB_API}/repos/{chosen}/issues/12/comments",
+        )
+        self.assertEqual(comment_calls[0][1], {"body": "/opencode corrigir o login"})
+        self.assertEqual(
+            result,
+            {
+                "ok": True,
+                "command": "pr",
+                "repo": chosen,
+                "pr": PULLS[0]["html_url"],
+            },
+        )
+        send_calls = [c for c in calls if "sendMessage" in c[0]]
+        self.assertIn(PULLS[0]["html_url"], send_calls[-1][1]["text"])
+        self.assertEqual(send_calls[-1][1]["reply_to_message_id"], 9)
+        self.assertIsNone(index.get_pending(42))
+
+    def test_pr_repo_shortcut_lists_open_prs(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: PULLS
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ):
+            result = run_webhook(build_update("/pr licitaradar", update_id=1))
+
+        repo = index.REPOS["licitaradar"]
+        self.assertEqual(result, {"ok": True, "stage": "choose_pr", "repo": repo})
+        text = [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        self.assertIn(f"PRs abertos em {repo}", text)
+        self.assertEqual(index.get_pending(42)["stage"], "pr")
+
+    def test_pr_repo_number_instruction_shortcut_comments_directly(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index,
+            "_post_json",
+            lambda url, payload, headers=None: calls.append((url, payload)) or {},
+        ), mock.patch.object(index, "_get_json", lambda *a, **k: self.fail("nao deveria listar PRs")):
+            result = run_webhook(
+                build_update("/pr licitaradar 12 corrigir o bot", update_id=1)
+            )
+
+        repo = index.REPOS["licitaradar"]
+        url = f"https://github.com/{repo}/pull/12"
+        self.assertEqual(
+            result, {"ok": True, "command": "pr", "repo": repo, "pr": url}
+        )
+        comment_calls = [
+            c for c in calls if c[0].startswith(index.GITHUB_API) and c[0].endswith("/comments")
+        ]
+        self.assertEqual(len(comment_calls), 1)
+        self.assertEqual(
+            comment_calls[0][0], f"{index.GITHUB_API}/repos/{repo}/issues/12/comments"
+        )
+        self.assertEqual(comment_calls[0][1], {"body": "/opencode corrigir o bot"})
+        self.assertIn(url, [c for c in calls if "sendMessage" in c[0]][-1][1]["text"])
+
+    def test_pr_invalid_repo_choice_cancels_without_comment(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ), mock.patch.object(index, "_get_json", lambda *a, **k: PULLS):
+            run_webhook(build_update("/pr", update_id=1))
+            result = run_webhook(build_update("abc", update_id=2))
+
+        self.assertEqual(result, {"ok": False, "stage": "cancelled"})
+        self.assertFalse(any(c[0].startswith(index.GITHUB_API) for c in calls))
+        text = [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        self.assertIn("cancelado", text)
+        self.assertIsNone(index.get_pending(42))
+
+    def test_pr_invalid_pr_choice_cancels_without_comment(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: PULLS
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ):
+            run_webhook(build_update("/pr", update_id=1))
+            run_webhook(build_update("1", update_id=2))
+            result = run_webhook(build_update("99", update_id=3))
+
+        self.assertEqual(result, {"ok": False, "stage": "cancelled"})
+        self.assertFalse(any(c[0].startswith(index.GITHUB_API) for c in calls))
+        text = [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        self.assertIn("cancelado", text)
+        self.assertIsNone(index.get_pending(42))
+
+    def test_cancel_during_pr_flow_does_not_comment(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: PULLS
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ):
+            run_webhook(build_update("/pr", update_id=1))
+            run_webhook(build_update("1", update_id=2))
+            run_webhook(build_update("1", update_id=3))
+            result = run_webhook(build_update("/cancelar", update_id=4))
+
+        self.assertEqual(result, {"ok": True, "stage": "cancelled"})
+        self.assertFalse(any(c[0].startswith(index.GITHUB_API) for c in calls))
+        self.assertIn(
+            "cancelado", [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        )
+        self.assertIsNone(index.get_pending(42))
+
+    def test_pr_duplicate_update_does_not_comment_twice(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        instruction = build_update("corrigir o login", update_id=4)
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: PULLS
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ):
+            run_webhook(build_update("/pr", update_id=1))
+            run_webhook(build_update("1", update_id=2))
+            run_webhook(build_update("1", update_id=3))
+            first = run_webhook(instruction)
+            second = run_webhook(instruction)
+
+        self.assertEqual(first["ok"], True)
+        self.assertEqual(second, {"ok": True, "duplicate": True})
+        comment_calls = [
+            c for c in calls if c[0].startswith(index.GITHUB_API) and c[0].endswith("/comments")
+        ]
+        self.assertEqual(len(comment_calls), 1)
+
+    def test_pr_comment_failure_warns_without_retry(self):
+        calls = []
+        attempts = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        error = urllib.error.HTTPError(
+            index.GITHUB_API, 403, "Forbidden", {}, io.BytesIO(b"denied")
+        )
+
+        def fake_post_json(url, payload, headers=None):
+            if url.startswith(index.GITHUB_API):
+                attempts.append(url)
+                raise error
+            calls.append((url, payload))
+            return {}
+
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", lambda url, headers=None: PULLS
+        ), mock.patch.object(index, "_post_json", fake_post_json):
+            run_webhook(build_update("/pr", update_id=1))
+            run_webhook(build_update("1", update_id=2))
+            run_webhook(build_update("1", update_id=3))
+            result = run_webhook(build_update("corrigir o login", update_id=4))
+
+        error.close()
+        self.assertEqual(result, {"ok": False, "stage": "github", "status": 403})
+        self.assertEqual(len(attempts), 1)
+        text = [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        self.assertIn("permissao negada", text)
+        self.assertIn(PULLS[0]["html_url"], text)
+        self.assertIn(PR_COMMENT_PERMISSIONS, text)
+        self.assertIsNone(index.get_pending(42))
 
     def test_unknown_command_does_not_create_issue(self):
         posted = []

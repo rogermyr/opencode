@@ -29,6 +29,8 @@ HELP_COMMANDS = {"ajuda", "help", "start", "comandos"}
 CREATE_COMMANDS = {"issue", "nova", "new", "criar", "task", "tarefa"}
 CLOSE_COMMANDS = {"fechar", "encerrar", "close", "fecha"}
 QUESTION_COMMANDS = {"pergunta", "perguntar", "question", "ask", "duvida"}
+PR_COMMANDS = {"pr"}
+CANCEL_COMMANDS = {"cancelar", "cancel", "cancela"}
 QUESTION_LABEL = "pergunta"
 QUESTION_INSTRUCTION = (
     "Responda apenas com a resposta, em portugues, sem alterar arquivos "
@@ -46,9 +48,13 @@ READ_COMMANDS = {
     "issues": "issues",
     "listar": "issues",
     "prs": "pulls",
-    "pr": "pulls",
     "pulls": "pulls",
 }
+
+PR_COMMENT_PERMISSIONS = (
+    "O token do GitHub precisa de Pull requests: read (para listar PRs) e "
+    "Issues: write (para comentar no PR), ou do escopo classico 'repo'."
+)
 
 HELP_TEXT = (
     "🤖 opencode • Central de Ajuda\n"
@@ -78,11 +84,13 @@ HELP_TEXT = (
     "• /status [repo] — resumo de issues e PRs abertos\n"
     "• /issues [repo] — lista as issues abertas\n"
     "• /prs [repo] — lista os PRs abertos\n"
+    "• /pr [repo] [número] [instrução] — comenta em um PR aberto\n"
     "• /pergunta [repo] <pergunta> — o opencode responde sem abrir PR\n"
     "\n"
     "━━━━━━━━━━━━━━━━━━━━\n"
     "⚙️ UTILITÁRIOS\n"
     "━━━━━━━━━━━━━━━━━━━━\n"
+    "• /cancelar — cancela o fluxo /pr em andamento\n"
     "• /ping — verifica se o bot está no ar\n"
     "• /ajuda, /help ou /start — mostra esta mensagem\n"
     "\n"
@@ -92,6 +100,7 @@ HELP_TEXT = (
     "• A primeira linha vira o título da issue; o restante vira o corpo.\n"
     "• O [repo] é opcional: sem ele, o bot pergunta qual usar.\n"
     "• Sem repositório, responda só com o número da lista (ex.: 1).\n"
+    "• No /pr, escolha o repositório, depois o PR e por fim envie a instrução.\n"
     "• Comandos desconhecidos não criam issues por engano.\n"
     "\n"
     "É só mandar sua tarefa. ✨"
@@ -125,6 +134,7 @@ def remember_pending(
     now = now or time.time()
     with _state_lock:
         _pending_repos[user_id] = {
+            "flow": "task",
             "text": text,
             "reply_text": reply_text or "",
             "message_id": message_id,
@@ -132,6 +142,33 @@ def remember_pending(
             "ts": now,
         }
     return choices
+
+
+def remember_pr_flow(
+    user_id: int | None,
+    stage: str,
+    choices: list | None = None,
+    repo: str | None = None,
+    pulls: list[dict] | None = None,
+    number: int | None = None,
+    url: str | None = None,
+    now: float | None = None,
+) -> None:
+    """Guarda o estado do fluxo guiado do /pr (repo -> PR -> instrucao)."""
+    if user_id is None:
+        return
+    now = now or time.time()
+    with _state_lock:
+        _pending_repos[user_id] = {
+            "flow": "pr",
+            "stage": stage,
+            "choices": list(choices or []),
+            "repo": repo,
+            "pulls": list(pulls or []),
+            "number": number,
+            "url": url,
+            "ts": now,
+        }
 
 
 def get_pending(user_id: int | None, now: float | None = None) -> dict | None:
@@ -241,8 +278,8 @@ def is_repo_selection(text: str) -> bool:
     return bool(SELECTION_PATTERN.match(text or ""))
 
 
-def parse_repo_selection(text: str, choices: list[str]) -> str | None:
-    """Converte a resposta numerica no repositorio correspondente."""
+def parse_selection(text: str, choices: list):
+    """Converte a resposta numerica no item correspondente da lista."""
     match = SELECTION_PATTERN.match(text or "")
     if not match:
         return None
@@ -250,6 +287,29 @@ def parse_repo_selection(text: str, choices: list[str]) -> str | None:
     if 1 <= index <= len(choices):
         return choices[index - 1]
     return None
+
+
+def parse_repo_selection(text: str, choices: list[str]) -> str | None:
+    """Converte a resposta numerica no repositorio correspondente."""
+    return parse_selection(text, choices)
+
+
+def short_title(title: str, limit: int = 60) -> str:
+    text = " ".join((title or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def format_pr_menu(repo: str, pulls: list[dict]) -> str:
+    """Monta a lista numerada de PRs abertos para a escolha do usuario."""
+    lines = [f"PRs abertos em {repo}. Escolha respondendo com o numero:", ""]
+    for index, pr in enumerate(pulls, 1):
+        number = pr.get("number")
+        title = short_title(pr.get("title"))
+        branch = (pr.get("head") or {}).get("ref") or "?"
+        lines.append(f"{index}) #{number} {title} (branch: {branch})")
+    return "\n".join(lines)
 
 
 def _json_request(
@@ -277,6 +337,14 @@ def _get_json(url: str, headers: dict | None = None) -> dict | list:
     request = urllib.request.Request(url, headers=headers or {}, method="GET")
     with urllib.request.urlopen(request, timeout=10) as response:
         return json.loads(response.read() or b"{}")
+
+
+def _http_error_detail(exc: urllib.error.HTTPError, limit: int = 300) -> str:
+    """Le o corpo do erro HTTP sem falhar quando a resposta nao foi anexada."""
+    try:
+        return exc.read().decode(errors="replace")[:limit]
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def extract_task(update: dict) -> tuple[int | None, int | None, str]:
@@ -415,6 +483,34 @@ def close_issue(repo: str, number: int, headers: dict, comment: str = "") -> dic
         {"state": "closed"},
         headers,
     )
+
+
+def comment_on_pr(repo: str, number: int, instruction: str, headers: dict) -> dict:
+    """Comenta no PR com o comando que faz o opencode continuar a tarefa."""
+    return _post_json(
+        f"{GITHUB_API}/repos/{repo}/issues/{number}/comments",
+        {"body": f"/opencode {instruction}"},
+        headers,
+    )
+
+
+def format_pr_comment_error(
+    repo: str, number: int, url: str, status: int | None = None
+) -> str:
+    """Aviso claro quando o comentario no PR falha, com o motivo e o link."""
+    if status == 403:
+        reason = "permissao negada pelo GitHub (HTTP 403)."
+    elif status == 404:
+        reason = "PR nao encontrado ou fechado (HTTP 404)."
+    elif status:
+        reason = f"falha do GitHub (HTTP {status})."
+    else:
+        reason = "erro inesperado ao falar com o GitHub."
+    lines = [f"Nao foi possivel comentar no PR #{number} de {repo}: {reason}"]
+    if url:
+        lines.append(url)
+    lines.append(PR_COMMENT_PERMISSIONS)
+    return "\n".join(lines)
 
 
 _HTML_ESCAPES = {"&": "&amp;", "<": "&lt;", ">": "&gt;"}
@@ -613,7 +709,6 @@ FORMATTERS = {
     "issues": format_issues,
     "listar": format_issues,
     "prs": format_pulls,
-    "pr": format_pulls,
     "pulls": format_pulls,
 }
 
@@ -976,6 +1071,106 @@ async def telegram_webhook(
         notify(format_repo_menu(choices), ctx["message_id"])
         return {"ok": True, "stage": "choose_repo"}
 
+    def request_pr_repo_selection() -> dict:
+        clear_pending(user_id)
+        choices = list(REPOS.values())
+        remember_pr_flow(user_id, "repo", choices=choices)
+        notify(format_repo_menu(choices), ctx["message_id"])
+        return {"ok": True, "stage": "choose_repo", "command": "pr"}
+
+    def fetch_open_prs(repo: str) -> list[dict] | None:
+        headers = github_headers()
+        if not headers:
+            notify("GITHUB_TOKEN nao configurado.")
+            return None
+        try:
+            return fetch_repo_items(repo, "pulls", headers)
+        except Exception as exc:  # noqa: BLE001
+            print(f"github: falha ao listar PRs {exc}", flush=True)
+            notify(_github_error_message(exc))
+            return None
+
+    def show_pr_menu(repo: str, pulls: list[dict]) -> dict:
+        remember_pr_flow(user_id, "pr", repo=repo, pulls=pulls)
+        notify(format_pr_menu(repo, pulls), ctx["message_id"])
+        return {"ok": True, "stage": "choose_pr", "repo": repo}
+
+    def ask_pr_instruction(repo: str, pr: dict) -> dict:
+        number = pr.get("number")
+        url = pr.get("html_url") or f"{GITHUB_WEB}/{repo}/pull/{number}"
+        remember_pr_flow(user_id, "instruction", repo=repo, number=number, url=url)
+        notify(
+            f"PR #{number} escolhido em {repo}.\n"
+            "Envie a instrucao na proxima mensagem. Use /cancelar para desistir.",
+            ctx["message_id"],
+        )
+        return {
+            "ok": True,
+            "stage": "choose_instruction",
+            "repo": repo,
+            "pr": url,
+        }
+
+    def submit_pr_comment(repo: str, number: int, instruction: str, url: str) -> dict:
+        clear_pending(user_id)
+        headers = github_headers()
+        if not headers:
+            notify("GITHUB_TOKEN nao configurado.")
+            return {"ok": False, "stage": "config"}
+        try:
+            comment_on_pr(repo, number, instruction, headers)
+        except urllib.error.HTTPError as exc:
+            detail = _http_error_detail(exc)
+            print(f"github: HTTP {exc.code} {detail}", flush=True)
+            notify(format_pr_comment_error(repo, number, url, exc.code))
+            return {"ok": False, "stage": "github", "status": exc.code}
+        except Exception as exc:  # noqa: BLE001
+            print(f"github: falha ao comentar no PR {exc}", flush=True)
+            notify(format_pr_comment_error(repo, number, url))
+            return {"ok": False, "stage": "github"}
+        notify(
+            f"Comentario enviado no PR #{number} de {repo}.\n{url}",
+            ctx["message_id"],
+        )
+        return {"ok": True, "command": "pr", "repo": repo, "pr": url}
+
+    def list_prs_for(repo: str) -> dict:
+        pulls = fetch_open_prs(repo)
+        if pulls is None:
+            return {"ok": False, "stage": "github"}
+        if not pulls:
+            clear_pending(user_id)
+            notify(f"Nenhum PR aberto em {repo}. Fluxo encerrado; nada foi comentado.")
+            return {"ok": True, "stage": "no_prs", "repo": repo}
+        return show_pr_menu(repo, pulls)
+
+    def handle_pr_flow(pending: dict) -> dict:
+        stage = pending.get("stage")
+        if stage == "repo":
+            chosen = parse_selection(
+                text, pending.get("choices") or list(REPOS.values())
+            )
+            if chosen is None:
+                clear_pending(user_id)
+                notify("Numero invalido. Fluxo /pr cancelado; nada foi comentado.")
+                return {"ok": False, "stage": "cancelled"}
+            return list_prs_for(chosen)
+        if stage == "pr":
+            pr = parse_selection(text, pending.get("pulls") or [])
+            if pr is None:
+                clear_pending(user_id)
+                notify("Numero invalido. Fluxo /pr cancelado; nada foi comentado.")
+                return {"ok": False, "stage": "cancelled"}
+            return ask_pr_instruction(pending.get("repo"), pr)
+        if stage == "instruction":
+            repo = pending.get("repo")
+            number = pending.get("number")
+            url = pending.get("url") or f"{GITHUB_WEB}/{repo}/pull/{number}"
+            return submit_pr_comment(repo, number, text, url)
+        clear_pending(user_id)
+        notify("Fluxo /pr cancelado; nada foi comentado.")
+        return {"ok": False, "stage": "cancelled"}
+
     if not claim_update(ctx["update_id"]):
         print(f"telegram: update duplicado update_id={ctx['update_id']}", flush=True)
         return {"ok": True, "duplicate": True}
@@ -989,6 +1184,17 @@ async def telegram_webhook(
 
     forced_repo = None
     pending = get_pending(user_id)
+    if pending and pending.get("flow") == "pr":
+        if command in CANCEL_COMMANDS:
+            clear_pending(user_id)
+            notify("Fluxo /pr cancelado; nada foi comentado.")
+            return {"ok": True, "stage": "cancelled"}
+        if command:
+            clear_pending(user_id)
+            pending = None
+        else:
+            return handle_pr_flow(pending)
+
     if pending:
         if is_repo_selection(text):
             chosen = parse_repo_selection(text, pending["choices"])
@@ -1020,6 +1226,43 @@ async def telegram_webhook(
     if command in {"repos", "repo", "repositorios"}:
         notify(format_repo_list())
         return {"ok": True, "repos": True}
+
+    if command in PR_COMMANDS:
+        headers = github_headers()
+        if not headers:
+            notify("GITHUB_TOKEN nao configurado.")
+            return {"ok": False, "stage": "config"}
+        prefix_repo, rest = parse_repo_prefix(args)
+        if prefix_repo is None:
+            return request_pr_repo_selection()
+        first, _, remainder = rest.partition(" ")
+        match = ISSUE_REF_PATTERN.match(first)
+        if match:
+            number = int(match.group(1))
+            instruction = remainder.strip()
+            if instruction:
+                url = f"{GITHUB_WEB}/{prefix_repo}/pull/{number}"
+                return submit_pr_comment(prefix_repo, number, instruction, url)
+            pulls = fetch_open_prs(prefix_repo)
+            if pulls is None:
+                return {"ok": False, "stage": "github"}
+            pr = next((p for p in pulls if p.get("number") == number), None)
+            if pr is None:
+                clear_pending(user_id)
+                notify(
+                    f"PR #{number} nao esta entre os PRs abertos de {prefix_repo}. "
+                    "Fluxo cancelado; nada foi comentado."
+                )
+                return {"ok": False, "stage": "cancelled"}
+            return ask_pr_instruction(prefix_repo, pr)
+        if rest:
+            clear_pending(user_id)
+            notify(
+                "Numero do PR invalido. Use /pr <repo> <numero> <instrucao> "
+                "ou /pr <repo> para listar os PRs abertos."
+            )
+            return {"ok": False, "stage": "invalid"}
+        return list_prs_for(prefix_repo)
 
     if command in READ_COMMANDS:
         headers = github_headers()
@@ -1065,7 +1308,7 @@ async def telegram_webhook(
         try:
             issue = close_issue(repo, number, headers, comment)
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")[:300]
+            detail = _http_error_detail(exc)
             print(f"github: HTTP {exc.code} {detail}", flush=True)
             notify(f"Erro ao encerrar a issue no GitHub: HTTP {exc.code}. Verifique o GITHUB_TOKEN.")
             return {"ok": False, "stage": "github", "status": exc.code}
@@ -1114,7 +1357,7 @@ async def telegram_webhook(
         try:
             issue = create_question_issue(repo, question, headers)
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")[:300]
+            detail = _http_error_detail(exc)
             print(f"github: HTTP {exc.code} {detail}", flush=True)
             notify(f"Erro ao enviar a pergunta ao GitHub: HTTP {exc.code}. Verifique o GITHUB_TOKEN.")
             return {"ok": False, "stage": "github", "status": exc.code}
@@ -1175,7 +1418,7 @@ async def telegram_webhook(
     try:
         issue = create_issue(repo, task, headers)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:300]
+        detail = _http_error_detail(exc)
         print(f"github: HTTP {exc.code} {detail}", flush=True)
         notify(f"Erro ao criar a issue no GitHub: HTTP {exc.code}. Verifique o GITHUB_TOKEN.")
         return {"ok": False, "stage": "github", "status": exc.code}
