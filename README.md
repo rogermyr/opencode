@@ -53,3 +53,8 @@ Confiabilidade e segurança:
 
 - `api/index.py`: app FastAPI com `/`, `/health`, `/api/telegram` e `/api/github`.
 - `tests/test_telegram.py`: testes de parsing, comandos, idempotência, limite e webhooks.
+
+## Watchdog de limite gratuito
+
+Ao atingir o limite gratuito, a Action é cancelada automaticamente.
+Um aviso é enviado ao Telegram informando o cancelamento.
