@@ -67,15 +67,19 @@ jobs:
           nohup "$RUNNER_TEMP/watchdog.sh" > "$RUNNER_TEMP/watchdog.log" 2>&1 < /dev/null &
           echo "Watchdog iniciado (PID $!)."
 
+      - name: Install OpenCode v1
+        run: |
+          npm install -g opencode-ai@1.19.6
+          opencode --version
+      
       - name: Run OpenCode
         id: opencode
         timeout-minutes: 25
-        uses: anomalyco/opencode/github@v1
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-        with:
-          model: opencode/deepseek-v4.1-flash-free
-
+          MODEL: opencode/deepseek-v4.1-flash-free
+        run: opencode github run
+  
       - name: Avisar no Telegram se o agente falhar ou der timeout
         if: always() && steps.opencode.outcome == 'failure'
         env:
