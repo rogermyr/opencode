@@ -32,6 +32,7 @@ Telegram -> rota de API na Vercel (`/api/telegram`) -> comentário `/opencode <t
 - `/status [repo]`: resume issues e PRs abertos.
 - `/issues [repo]` e `/prs [repo]`: listam issues e PRs abertos.
 - `/pr [repo] [numero] [instrucao]`: comenta em um PR existente para o opencode continuar a tarefa, sem merge automatico. Sem argumentos, o bot pergunta o repositório (numerado); depois lista os PRs abertos (número, título curto e branch de origem) para escolha numerada; por fim pede a instrução em texto livre. O comentário enviado é exatamente `/opencode <instrução>`. Atalhos: `/pr <repo>` pula a pergunta do repositório e lista os PRs, e `/pr <repo> <numero> <instrução>` comenta direto.
+- `/promover [repo]`: abre um PR de `staging` para `main` no repositório informado (alias `licitaradar`/`aijudi` ou `owner/repo`), com o título `Produção: staging → main`, sem merge automático. Se já existir um PR aberto de `staging` para `main`, responde com o link existente sem duplicar; se as branches estiverem iguais, avisa que não há nada para promover. O link do PR volta pelo Telegram.
 - `/cancelar`: cancela o fluxo guiado do `/pr` sem comentar nada.
 - `/repos`: lista os repositórios disponíveis, numerados.
 - `/ping`: verifica se o bot está no ar.
@@ -49,6 +50,7 @@ Confiabilidade e segurança:
 - Mensagens longas são divididas antes de enviar ao Telegram.
 - Comandos desconhecidos não criam issues por engano.
 - O comando `/pr` usa o `GITHUB_TOKEN` já configurado na Vercel, sem segredo no código. Para listar PRs e comentar, o token precisa de `Pull requests: read` e `Issues: write` (ou do escopo clássico `repo`); se faltar permissão, o Telegram recebe o motivo resumido e o link do PR.
+- O comando `/promover` usa o mesmo `GITHUB_TOKEN` via ambiente, sem segredo no código; para abrir o PR `staging → main`, o token precisa da permissão mínima `Pull requests: write`.
 - O placeholder `Working...` do opencode é ignorado; se o evento `edited` chegar desatualizado, a resposta final é relida pela API do GitHub e não é reenviada em duplicidade.
 - Quando o fluxo do opencode falha (`workflow_run` com `failure`, `timed_out` ou `action_required`), o bot avisa no Telegram com o título da execução e o link do run.
 - Quando o deploy de uma branch do opencode falha (`deployment_status` com `failure` ou `error`), o Telegram avisa com a ref, o ambiente e o link da falha; o bot não pede correção automática.
