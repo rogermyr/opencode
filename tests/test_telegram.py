@@ -50,14 +50,18 @@ import api.index as index
 from api.index import (
     HELP_TEXT,
     PR_COMMENT_PERMISSIONS,
+    PROMOTE_PERMISSIONS,
+    PROMOTE_TITLE,
     build_issue_payload,
     build_question_comment,
     build_question_payload,
     claim_update,
     extract_context,
     extract_task,
+    find_open_promotion_pr,
     format_issues,
     format_pr_menu,
+    format_promotion_error,
     format_pulls,
     format_repo_list,
     format_repo_menu,
@@ -602,6 +606,30 @@ class PureFunctionTests(unittest.TestCase):
         )
         self.assertIn("…", long_title)
         self.assertNotIn("x" * 100, long_title)
+
+    def test_find_open_promotion_pr_matches_staging_to_main(self):
+        pulls = [
+            {"number": 1, "head": {"ref": "fix/login"}, "base": {"ref": "main"}},
+            {
+                "number": 2,
+                "html_url": "https://github.com/r/r/pull/2",
+                "head": {"ref": "staging"},
+                "base": {"ref": "main"},
+            },
+        ]
+        found = find_open_promotion_pr(pulls)
+        self.assertEqual(found["number"], 2)
+        self.assertIsNone(
+            find_open_promotion_pr(
+                [{"number": 3, "head": {"ref": "staging"}, "base": {"ref": "develop"}}]
+            )
+        )
+
+    def test_format_promotion_error_mentions_permission(self):
+        message = format_promotion_error("r/r", 403)
+        self.assertIn("permissao negada", message)
+        self.assertIn(PROMOTE_PERMISSIONS, message)
+        self.assertIn("r/r", format_promotion_error("r/r"))
 
     def test_pr_flow_expires_after_ttl(self):
         index._pending_repos.clear()
@@ -1336,6 +1364,226 @@ class WebhookTests(unittest.TestCase):
         self.assertIn(PULLS[0]["html_url"], text)
         self.assertIn(PR_COMMENT_PERMISSIONS, text)
         self.assertIsNone(index.get_pending(42))
+
+    def test_promote_opens_staging_to_main_pr(self):
+        calls = []
+        compare = {"status": "ahead", "ahead_by": 2}
+
+        def fake_get_json(url, headers=None):
+            if "/compare/" in url:
+                return compare
+            return []
+
+        def fake_post_json(url, payload, headers=None):
+            calls.append((url, payload))
+            if url.endswith("/pulls"):
+                return {
+                    "number": 21,
+                    "html_url": "https://github.com/rogermyr/licitaradar/pull/21",
+                }
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", fake_get_json
+        ), mock.patch.object(index, "_post_json", fake_post_json):
+            result = run_webhook(
+                build_update("/promover licitaradar", update_id=1, message_id=77)
+            )
+
+        repo = index.REPOS["licitaradar"]
+        self.assertEqual(
+            result,
+            {
+                "ok": True,
+                "command": "promover",
+                "repo": repo,
+                "pr": "https://github.com/rogermyr/licitaradar/pull/21",
+            },
+        )
+        pr_calls = [c for c in calls if c[0] == f"{index.GITHUB_API}/repos/{repo}/pulls"]
+        self.assertEqual(len(pr_calls), 1)
+        self.assertEqual(pr_calls[0][1]["title"], PROMOTE_TITLE)
+        self.assertEqual(pr_calls[0][1]["head"], "staging")
+        self.assertEqual(pr_calls[0][1]["base"], "main")
+        send_calls = [c for c in calls if "sendMessage" in c[0]]
+        self.assertIn("pull/21", send_calls[-1][1]["text"])
+        self.assertEqual(send_calls[-1][1]["reply_to_message_id"], 77)
+
+    def test_promote_reuses_existing_open_pr_without_duplicating(self):
+        calls = []
+        existing = [
+            {
+                "number": 30,
+                "title": PROMOTE_TITLE,
+                "html_url": "https://github.com/rogermyr/aijudi/pull/30",
+                "head": {"ref": "staging"},
+                "base": {"ref": "main"},
+            }
+        ]
+
+        def fake_get_json(url, headers=None):
+            if "/compare/" in url:
+                self.fail("nao deveria comparar branches com PR existente")
+            return existing
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", fake_get_json
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ):
+            result = run_webhook(build_update("/promover aijudi", update_id=1))
+
+        repo = index.REPOS["aijudi"]
+        self.assertEqual(
+            result,
+            {
+                "ok": True,
+                "command": "promover",
+                "repo": repo,
+                "pr": "https://github.com/rogermyr/aijudi/pull/30",
+                "existing": True,
+            },
+        )
+        self.assertFalse(
+            any(c[0] == f"{index.GITHUB_API}/repos/{repo}/pulls" for c in calls)
+        )
+        text = [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        self.assertIn("Ja existe um PR aberto", text)
+        self.assertIn("pull/30", text)
+
+    def test_promote_reports_nothing_when_branches_are_equal(self):
+        calls = []
+
+        def fake_get_json(url, headers=None):
+            if "/compare/" in url:
+                return {"status": "identical", "ahead_by": 0}
+            return []
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", fake_get_json
+        ), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ):
+            result = run_webhook(build_update("/promover licitaradar", update_id=1))
+
+        repo = index.REPOS["licitaradar"]
+        self.assertEqual(
+            result,
+            {"ok": True, "command": "promover", "repo": repo, "stage": "no_changes"},
+        )
+        self.assertFalse(
+            any(c[0] == f"{index.GITHUB_API}/repos/{repo}/pulls" for c in calls)
+        )
+        text = [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        self.assertIn("nao ha nada para promover", text)
+
+    def test_promote_without_repo_asks_for_selection(self):
+        calls = []
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_post_json", lambda url, payload, headers=None: calls.append((url, payload)) or {}
+        ), mock.patch.object(index, "_get_json", lambda *a, **k: self.fail("nao deveria consultar")):
+            result = run_webhook(build_update("/promover", update_id=1))
+
+        self.assertEqual(result, {"ok": True, "stage": "choose_repo"})
+        text = [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        self.assertIn("Escolha o repositorio", text)
+        self.assertIn("1)", text)
+        self.assertFalse(any(c[0].startswith(index.GITHUB_API) for c in calls))
+
+    def test_promote_after_repo_selection_uses_chosen_repo(self):
+        calls = []
+
+        def fake_get_json(url, headers=None):
+            if "/compare/" in url:
+                return {"status": "ahead", "ahead_by": 1}
+            return []
+
+        def fake_post_json(url, payload, headers=None):
+            calls.append((url, payload))
+            if url.endswith("/pulls"):
+                return {
+                    "number": 40,
+                    "html_url": "https://github.com/rogermyr/opencode/pull/40",
+                }
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", fake_get_json
+        ), mock.patch.object(index, "_post_json", fake_post_json):
+            first = run_webhook(build_update("/promover", update_id=1))
+            second = run_webhook(build_update("1", update_id=2))
+
+        repo = list(index.REPOS.values())[0]
+        self.assertEqual(first, {"ok": True, "stage": "choose_repo"})
+        self.assertEqual(
+            second,
+            {
+                "ok": True,
+                "command": "promover",
+                "repo": repo,
+                "pr": "https://github.com/rogermyr/opencode/pull/40",
+            },
+        )
+        pr_calls = [c for c in calls if c[0] == f"{index.GITHUB_API}/repos/{repo}/pulls"]
+        self.assertEqual(len(pr_calls), 1)
+
+    def test_promote_permission_error_mentions_minimal_permission(self):
+        calls = []
+        error = urllib.error.HTTPError(
+            index.GITHUB_API, 403, "Forbidden", {}, io.BytesIO(b"denied")
+        )
+
+        def fake_get_json(url, headers=None):
+            if "/compare/" in url:
+                return {"status": "ahead", "ahead_by": 1}
+            return []
+
+        def fake_post_json(url, payload, headers=None):
+            if url.startswith(index.GITHUB_API):
+                raise error
+            calls.append((url, payload))
+            return {}
+
+        env = {
+            "TELEGRAM_ALLOWED_USER_ID": "42",
+            "TELEGRAM_BOT_TOKEN": "token",
+            "GITHUB_TOKEN": "gh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            index, "_get_json", fake_get_json
+        ), mock.patch.object(index, "_post_json", fake_post_json):
+            result = run_webhook(build_update("/promover aijudi", update_id=1))
+
+        error.close()
+        self.assertEqual(result, {"ok": False, "stage": "github", "status": 403})
+        text = [c for c in calls if "sendMessage" in c[0]][-1][1]["text"]
+        self.assertIn("permissao negada", text)
+        self.assertIn(PROMOTE_PERMISSIONS, text)
 
     def test_unknown_command_does_not_create_issue(self):
         posted = []

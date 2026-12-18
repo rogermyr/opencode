@@ -30,6 +30,7 @@ CREATE_COMMANDS = {"issue", "nova", "new", "criar", "task", "tarefa"}
 CLOSE_COMMANDS = {"fechar", "encerrar", "close", "fecha"}
 QUESTION_COMMANDS = {"pergunta", "perguntar", "question", "ask", "duvida"}
 PR_COMMANDS = {"pr"}
+PROMOTE_COMMANDS = {"promover", "promote"}
 CANCEL_COMMANDS = {"cancelar", "cancel", "cancela"}
 QUESTION_LABEL = "pergunta"
 QUESTION_INSTRUCTION = (
@@ -54,6 +55,14 @@ READ_COMMANDS = {
 PR_COMMENT_PERMISSIONS = (
     "O token do GitHub precisa de Pull requests: read (para listar PRs) e "
     "Issues: write (para comentar no PR), ou do escopo classico 'repo'."
+)
+
+PROMOTE_HEAD = "staging"
+PROMOTE_BASE = "main"
+PROMOTE_TITLE = "Produção: staging → main"
+PROMOTE_PERMISSIONS = (
+    "O token do GitHub precisa de Pull requests: write para abrir o PR "
+    "staging → main."
 )
 
 HELP_TEXT = (
@@ -86,6 +95,7 @@ HELP_TEXT = (
     "• /prs [repo] — lista os PRs abertos\n"
     "• /pr [repo] [número] [instrução] — comenta em um PR aberto\n"
     "• /pergunta [repo] <pergunta> — o opencode responde sem abrir PR\n"
+    "• /promover [repo] — abre PR staging → main (sem merge automático)\n"
     "\n"
     "━━━━━━━━━━━━━━━━━━━━\n"
     "⚙️ UTILITÁRIOS\n"
@@ -511,6 +521,86 @@ def format_pr_comment_error(
         lines.append(url)
     lines.append(PR_COMMENT_PERMISSIONS)
     return "\n".join(lines)
+
+
+def find_open_promotion_pr(pulls: list[dict]) -> dict | None:
+    """Retorna o PR aberto de staging para main, se ja existir."""
+    for pr in pulls:
+        head = str((pr.get("head") or {}).get("ref") or "")
+        base = str((pr.get("base") or {}).get("ref") or "")
+        if head == PROMOTE_HEAD and base == PROMOTE_BASE:
+            return pr
+    return None
+
+
+def staging_has_changes(repo: str, headers: dict) -> bool:
+    """Indica se staging tem commits que ainda nao estao em main."""
+    data = _get_json(
+        f"{GITHUB_API}/repos/{repo}/compare/{PROMOTE_BASE}...{PROMOTE_HEAD}",
+        headers,
+    )
+    if not isinstance(data, dict):
+        return True
+    if str(data.get("status") or "") == "identical":
+        return False
+    ahead_by = data.get("ahead_by")
+    if ahead_by is None:
+        return True
+    return ahead_by > 0
+
+
+def create_promotion_pr(repo: str, headers: dict) -> dict:
+    """Abre o PR de producao sem fazer merge automatico."""
+    return _post_json(
+        f"{GITHUB_API}/repos/{repo}/pulls",
+        {
+            "title": PROMOTE_TITLE,
+            "head": PROMOTE_HEAD,
+            "base": PROMOTE_BASE,
+            "body": (
+                "Promocao de staging para main criada pelo bot do Telegram.\n\n"
+                "Sem merge automatico: a revisao e o merge sao manuais."
+            ),
+        },
+        headers,
+    )
+
+
+def promote_staging_to_main(repo: str, headers: dict) -> dict:
+    """Abre (ou reaproveita) o PR staging -> main no repositorio informado."""
+    pulls = fetch_repo_items(repo, "pulls", headers)
+    existing = find_open_promotion_pr(pulls)
+    if existing is not None:
+        number = existing.get("number")
+        url = existing.get("html_url") or f"{GITHUB_WEB}/{repo}/pull/{number}"
+        return {"status": "existing", "number": number, "pr": url}
+    if not staging_has_changes(repo, headers):
+        return {"status": "no_changes"}
+    pr = create_promotion_pr(repo, headers)
+    number = pr.get("number")
+    url = pr.get("html_url") or f"{GITHUB_WEB}/{repo}/pull/{number}"
+    return {"status": "created", "number": number, "pr": url}
+
+
+def format_promotion_error(repo: str, status: int | None = None) -> str:
+    """Aviso claro quando nao e possivel abrir o PR de producao."""
+    if status == 403:
+        reason = "permissao negada pelo GitHub (HTTP 403)."
+    elif status == 404:
+        reason = "repositorio ou branch nao encontrado (HTTP 404)."
+    elif status == 422:
+        reason = (
+            "o GitHub recusou o PR (HTTP 422); verifique se staging e main "
+            "existem e se ha diferencas."
+        )
+    elif status:
+        reason = f"falha do GitHub (HTTP {status})."
+    else:
+        reason = "erro inesperado ao falar com o GitHub."
+    return (
+        f"Nao foi possivel promover {repo}: {reason}\n"
+        f"{PROMOTE_PERMISSIONS}"
+    )
 
 
 _HTML_ESCAPES = {"&": "&amp;", "<": "&lt;", ">": "&gt;"}
@@ -1263,6 +1353,66 @@ async def telegram_webhook(
             )
             return {"ok": False, "stage": "invalid"}
         return list_prs_for(prefix_repo)
+
+    if command in PROMOTE_COMMANDS:
+        headers = github_headers()
+        if not headers:
+            notify("GITHUB_TOKEN nao configurado.")
+            return {"ok": False, "stage": "config"}
+        if forced_repo is not None:
+            repo = forced_repo
+        else:
+            prefix_repo, _ = parse_repo_prefix(args)
+            if prefix_repo is None:
+                return request_repo_selection()
+            repo = prefix_repo
+        print(f"telegram: promocao aceita user_id={user_id} repo={repo}", flush=True)
+        try:
+            promotion = promote_staging_to_main(repo, headers)
+        except urllib.error.HTTPError as exc:
+            detail = _http_error_detail(exc)
+            print(f"github: HTTP {exc.code} {detail}", flush=True)
+            notify(format_promotion_error(repo, exc.code), ctx["message_id"])
+            return {"ok": False, "stage": "github", "status": exc.code}
+        except Exception as exc:  # noqa: BLE001
+            print(f"github: falha {exc}", flush=True)
+            notify(format_promotion_error(repo), ctx["message_id"])
+            return {"ok": False, "stage": "github"}
+        if promotion["status"] == "existing":
+            notify(
+                f"Ja existe um PR aberto de staging → main em {repo}:\n"
+                f"{promotion['pr']}",
+                ctx["message_id"],
+            )
+            return {
+                "ok": True,
+                "command": "promover",
+                "repo": repo,
+                "pr": promotion["pr"],
+                "existing": True,
+            }
+        if promotion["status"] == "no_changes":
+            notify(
+                f"As branches staging e main de {repo} estao iguais; "
+                "nao ha nada para promover.",
+                ctx["message_id"],
+            )
+            return {
+                "ok": True,
+                "command": "promover",
+                "repo": repo,
+                "stage": "no_changes",
+            }
+        notify(
+            f"PR de producao aberto em {repo}: {promotion['pr']}",
+            ctx["message_id"],
+        )
+        return {
+            "ok": True,
+            "command": "promover",
+            "repo": repo,
+            "pr": promotion["pr"],
+        }
 
     if command in READ_COMMANDS:
         headers = github_headers()
